@@ -1,0 +1,821 @@
+diff --git a/shared/management/networkmap/nmdata/routed_source.go b/shared/management/networkmap/nmdata/routed_source.go
+new file mode 100644
+--- /dev/null
++++ b/shared/management/networkmap/nmdata/routed_source.go
+@@ -0,0 +1,91 @@
++package nmdata
++
++import (
++	"net/netip"
++	"strconv"
++	"strings"
++)
++
++// RoutedSourceCapability is a downstream capability. The open proto enum
++// carries it without changing the upstream message schema.
++const RoutedSourceCapability int32 = 100000001
++
++const routedSourcePrefix = "route:"
++
++// IsRoutedSource identifies the reserved, explicit legacy-route policy reference.
++func IsRoutedSource(resource Resource) bool {
++	return strings.HasPrefix(resource.ID, routedSourcePrefix)
++}
++
++// ParseRoutedSource parses a route identifier and its pinned IPv4 subnet.
++func ParseRoutedSource(resource Resource) (string, netip.Prefix, bool) {
++	if resource.Type != "subnet" || !IsRoutedSource(resource) {
++		return "", netip.Prefix{}, false
++	}
++	id, cidr, ok := strings.Cut(strings.TrimPrefix(resource.ID, routedSourcePrefix), ":")
++	if !ok || id == "" {
++		return "", netip.Prefix{}, false
++	}
++	prefix, err := netip.ParsePrefix(cidr)
++	if err != nil || !prefix.Addr().Is4() || prefix.Bits() == 0 || prefix != prefix.Masked() {
++		return "", netip.Prefix{}, false
++	}
++	return id, prefix, true
++}
++
++// RoutedSourceResource constructs the policy reference from a validated route.
++func RoutedSourceResource(id string, prefix netip.Prefix) Resource {
++	return Resource{Type: "subnet", ID: routedSourcePrefix + id + ":" + prefix.String()}
++}
++
++// EligibleRoutedSource reports whether a route is an unambiguous IPv4 source.
++func EligibleRoutedSource(route *Route, prefix netip.Prefix) bool {
++	return route != nil && route.Enabled && !route.Masquerade &&
++		route.NetworkType == NetworkTypeIPv4 && len(route.Domains) == 0 &&
++		route.Peer != "" && len(route.PeerGroups) == 0 &&
++		prefix.IsValid() && prefix.Addr().Is4() && prefix.Bits() > 0 &&
++		route.Network == prefix
++}
++
++// ValidRoutedSourceRule limits the feature to directional network-level access.
++// Non-enrolled hosts cannot satisfy device posture or identity-based protocols.
++func ValidRoutedSourceRule(rule *PolicyRule, postureChecks []string) bool {
++	if rule == nil || len(postureChecks) != 0 || len(rule.Sources) != 0 ||
++		rule.Bidirectional || rule.Action != "accept" ||
++		len(rule.AuthorizedGroups) != 0 || rule.AuthorizedUser != "" || rule.SessionPubKey != "" {
++		return false
++	}
++	if _, _, ok := ParseRoutedSource(rule.SourceResource); !ok {
++		return false
++	}
++	if rule.DestinationResource.ID != "" || rule.DestinationResource.Type != "" {
++		if rule.DestinationResource.Type != "peer" || rule.DestinationResource.ID == "" ||
++			len(rule.Destinations) != 0 {
++			return false
++		}
++	} else if len(rule.Destinations) == 0 {
++		return false
++	}
++	switch rule.Protocol {
++	case "all", "icmp":
++		return len(rule.Ports) == 0 && len(rule.PortRanges) == 0
++	case "tcp", "udp":
++		if len(rule.Ports) > 0 && len(rule.PortRanges) > 0 {
++			return false
++		}
++		for _, port := range rule.Ports {
++			n, err := strconv.ParseUint(port, 10, 16)
++			if err != nil || n == 0 {
++				return false
++			}
++		}
++		for _, portRange := range rule.PortRanges {
++			if portRange.Start == 0 || portRange.End < portRange.Start {
++				return false
++			}
++		}
++		return true
++	default:
++		return false
++	}
++}
+diff --git a/shared/management/networkmap/nmdata/policy.go b/shared/management/networkmap/nmdata/policy.go
+--- a/shared/management/networkmap/nmdata/policy.go
++++ b/shared/management/networkmap/nmdata/policy.go
+@@ -82,6 +82,9 @@
+ 
+ // PolicyRuleImpliesLegacySSH is the twin-typed sibling of types.PolicyRuleImpliesLegacySSH.
+ func PolicyRuleImpliesLegacySSH(rule *PolicyRule) bool {
++	if rule == nil || IsRoutedSource(rule.SourceResource) {
++		return false
++	}
+ 	return rule.Protocol == policyRuleProtocolALL ||
+ 		(rule.Protocol == policyRuleProtocolTCP && (portsIncludesSSH(rule.Ports) || portRangeIncludesSSH(rule.PortRanges)))
+ }
+diff --git a/shared/management/types/firewall_rule.go b/shared/management/types/firewall_rule.go
+--- a/shared/management/types/firewall_rule.go
++++ b/shared/management/types/firewall_rule.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"context"
+ 	"fmt"
++	"net/netip"
+ 	"reflect"
+ 	"strconv"
+ 	"strings"
+@@ -25,6 +26,9 @@
+ 
+ 	// PeerIP of the peer
+ 	PeerIP string
++
++	// SourcePrefix is set only for explicit routed-source rules.
++	SourcePrefix netip.Prefix
+ 
+ 	// Direction of the traffic
+ 	Direction int
+diff --git a/shared/management/types/networkmap_components.go b/shared/management/types/networkmap_components.go
+--- a/shared/management/types/networkmap_components.go
++++ b/shared/management/types/networkmap_components.go
+@@ -205,7 +205,7 @@
+ 		Routes:              append(filterAndExpandRoutes(networkResourcesRoutes, includeIPv6), routesUpdate...),
+ 		DNSConfig:           dnsUpdate,
+ 		OfflinePeers:        offlinePeers,
+-		FirewallRules:       connRes.firewallRules,
++		FirewallRules:       append(connRes.firewallRules, c.routedSourceFirewallRules(routesUpdate, networkResourcesRoutes)...),
+ 		RoutesFirewallRules: append(networkResourcesFirewallRules, routesFirewallRules...),
+ 		AuthorizedUsers:     connRes.authorizedUsers,
+ 		VNCAuthorizedUsers:  connRes.vncAuthorizedUsers,
+@@ -271,6 +271,10 @@
+ 	generateResources func(*nmdata.PolicyRule, []*nmdata.Peer, int),
+ 	state *PeerConnResolveState,
+ ) {
++	// Routed sources are handled separately from peer identities and SSH authorization.
++	if nmdata.IsRoutedSource(rule.SourceResource) {
++		return
++	}
+ 	sourcePeers, peerInSources := c.resolveRuleEndpoint(rule.SourceResource, rule.Sources, targetPeerID, sourcePostureChecks)
+ 	destinationPeers, peerInDestinations := c.resolveRuleEndpoint(rule.DestinationResource, rule.Destinations, targetPeerID, nil)
+ 
+@@ -749,7 +753,7 @@
+ 				continue
+ 			}
+ 			for _, rule := range policy.Rules {
+-				if rule == nil {
++				if rule == nil || nmdata.IsRoutedSource(rule.SourceResource) {
+ 					continue
+ 				}
+ 				if slices.Contains(rule.Destinations, groupID) {
+@@ -770,7 +774,7 @@
+ 		}
+ 
+ 		for _, rule := range policy.Rules {
+-			if rule == nil || !rule.Enabled {
++			if rule == nil || !rule.Enabled || nmdata.IsRoutedSource(rule.SourceResource) {
+ 				continue
+ 			}
+ 
+@@ -880,6 +884,9 @@
+ }
+ 
+ func (c *NetworkMapComponents) getResourcePolicyPeers(policy *nmdata.Policy) []string {
++	if nmdata.IsRoutedSource(policy.Rules[0].SourceResource) {
++		return nil
++	}
+ 	if policy.Rules[0].SourceResource.Type == string(ResourceTypePeer) && policy.Rules[0].SourceResource.ID != "" {
+ 		return []string{policy.Rules[0].SourceResource.ID}
+ 	}
+@@ -982,7 +989,7 @@
+ 			continue
+ 		}
+ 		for _, rule := range policy.Rules {
+-			if rule == nil {
++			if rule == nil || nmdata.IsRoutedSource(rule.SourceResource) {
+ 				continue
+ 			}
+ 			for _, sourceGroup := range rule.Sources {
+diff --git a/shared/management/types/routed_source_firewall.go b/shared/management/types/routed_source_firewall.go
+new file mode 100644
+--- /dev/null
++++ b/shared/management/types/routed_source_firewall.go
+@@ -0,0 +1,109 @@
++package types
++
++import (
++	"net/netip"
++	"strconv"
++
++	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
++)
++
++// routedSourceFirewallRules adds local-input ACLs only for an explicitly
++// selected route already available to this peer via the ordinary ACL map.
++func (c *NetworkMapComponents) routedSourceFirewallRules(routes, resourceRoutes []*nmdata.Route) []*FirewallRule {
++	target := c.GetPeerInfo(c.PeerID)
++	if target == nil || !target.SupportsSourcePrefixes() || !target.HasCapability(nmdata.RoutedSourceCapability) || c.Network == nil {
++		return nil
++	}
++	overlay, err := netip.ParsePrefix(c.Network.Net.String())
++	if err != nil || !overlay.Addr().Is4() {
++		return nil
++	}
++	var rules []*FirewallRule
++	for _, policy := range c.Policies {
++		if policy == nil || !policy.Enabled {
++			continue
++		}
++		for _, rule := range policy.Rules {
++			if rule == nil || !rule.Enabled || !nmdata.ValidRoutedSourceRule(rule, policy.SourcePostureChecks) {
++				continue
++			}
++			_, member := c.resolveRuleEndpoint(rule.DestinationResource, rule.Destinations, c.PeerID, nil)
++			if !member {
++				continue
++			}
++			id, prefix, _ := nmdata.ParseRoutedSource(rule.SourceResource)
++			if prefix.Overlaps(overlay) || !c.admittedSourceRoute(id, prefix, routes, resourceRoutes) {
++				continue
++			}
++			rules = append(rules, expandRoutedSourceRule(rule, prefix)...)
++		}
++	}
++	return rules
++}
++
++func (c *NetworkMapComponents) admittedSourceRoute(id string, prefix netip.Prefix, routes, resourceRoutes []*nmdata.Route) bool {
++	var routerKey string
++	for _, raw := range c.Routes {
++		if raw == nil || raw.ID != id || !nmdata.EligibleRoutedSource(raw, prefix) || raw.Peer == c.PeerID {
++			continue
++		}
++		router := c.GetPeerInfo(raw.Peer)
++		if router == nil || router.Key == "" || c.IsLoginExpired(router) {
++			return false
++		}
++		routerKey = router.Key
++		break
++	}
++	if routerKey == "" {
++		return false
++	}
++	found := false
++	for _, route := range routes {
++		if route == nil {
++			continue
++		}
++		if route.ID == id && route.Enabled && !route.Masquerade && route.Network == prefix && route.Peer == routerKey {
++			found = true
++			continue
++		}
++		// Ambiguous cryptokey routing must never grant access from another peer.
++		if route.Peer != routerKey && (route.IsDynamic() || !route.Network.IsValid() || route.Network.Overlaps(prefix)) {
++			return false
++		}
++	}
++	for _, route := range resourceRoutes {
++		if route != nil && route.Peer != routerKey && (route.IsDynamic() || !route.Network.IsValid() || route.Network.Overlaps(prefix)) {
++			return false
++		}
++	}
++	return found
++}
++
++func expandRoutedSourceRule(rule *nmdata.PolicyRule, prefix netip.Prefix) []*FirewallRule {
++	base := FirewallRule{
++		PolicyID: rule.ID, SourcePrefix: prefix, Direction: FirewallRuleDirectionIN,
++		Action: rule.Action, Protocol: rule.Protocol,
++	}
++	var rules []*FirewallRule
++	for _, port := range rule.Ports {
++		value, err := strconv.ParseUint(port, 10, 16)
++		if err != nil || value == 0 {
++			return nil
++		}
++		copy := base
++		copy.Port = strconv.FormatUint(value, 10)
++		rules = append(rules, &copy)
++	}
++	for _, ports := range rule.PortRanges {
++		if ports.Start == 0 || ports.End < ports.Start {
++			return nil
++		}
++		copy := base
++		copy.PortRange = RulePortRange{Start: ports.Start, End: ports.End}
++		rules = append(rules, &copy)
++	}
++	if len(rule.Ports) == 0 && len(rule.PortRanges) == 0 {
++		return []*FirewallRule{&base}
++	}
++	return rules
++}
+diff --git a/shared/management/networkmap/encode.go b/shared/management/networkmap/encode.go
+--- a/shared/management/networkmap/encode.go
++++ b/shared/management/networkmap/encode.go
+@@ -73,7 +73,16 @@
+ 			Port:      rule.Port,
+ 		}
+ 
+-		if useSourcePrefixes && rule.PeerIP != "" {
++		if rule.SourcePrefix.IsValid() {
++			if !useSourcePrefixes || rule.SourcePrefix.Bits() == 0 {
++				continue
++			}
++			encoded, err := netiputil.EncodePrefix(rule.SourcePrefix.Masked())
++			if err != nil {
++				continue
++			}
++			fwRule.SourcePrefixes = [][]byte{encoded}
++		} else if useSourcePrefixes && rule.PeerIP != "" {
+ 			result = append(result, populateSourcePrefixes(fwRule, rule, includeIPv6)...)
+ 		}
+ 
+diff --git a/client/internal/acl/manager.go b/client/internal/acl/manager.go
+--- a/client/internal/acl/manager.go
++++ b/client/internal/acl/manager.go
+@@ -575,11 +575,11 @@
+ 	if len(r.SourcePrefixes) > 0 {
+ 		out := make([]netip.Prefix, 0, len(r.SourcePrefixes))
+ 		for _, raw := range r.SourcePrefixes {
+-			addr, err := netiputil.DecodeAddr(raw)
++			prefix, err := netiputil.DecodePrefix(raw)
+ 			if err != nil {
+ 				return nil, fmt.Errorf("decode source prefix: %w", err)
+ 			}
+-			out = append(out, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
++			out = append(out, prefix.Masked())
+ 		}
+ 		return out, nil
+ 	}
+diff --git a/shared/management/client/grpc.go b/shared/management/client/grpc.go
+--- a/shared/management/client/grpc.go
++++ b/shared/management/client/grpc.go
+@@ -27,6 +27,7 @@
+ 	"github.com/netbirdio/netbird/encryption"
+ 	"github.com/netbirdio/netbird/shared/management/domain"
+ 	nbmgmtgrpc "github.com/netbirdio/netbird/shared/management/grpc"
++	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
+ 	"github.com/netbirdio/netbird/shared/management/proto"
+ 	"github.com/netbirdio/netbird/util/wsproxy"
+ )
+@@ -1103,6 +1104,9 @@
+ 		proto.PeerCapability_PeerCapabilitySourcePrefixes,
+ 		proto.PeerCapability_PeerCapabilityPQMLKEM,
+ 	}
++	if info.GoOS == "linux" {
++		caps = append(caps, proto.PeerCapability(nmdata.RoutedSourceCapability))
++	}
+ 	if !info.DisableIPv6 {
+ 		caps = append(caps, proto.PeerCapability_PeerCapabilityIPv6Overlay)
+ 	}
+diff --git a/shared/management/networkmap/envelope.go b/shared/management/networkmap/envelope.go
+--- a/shared/management/networkmap/envelope.go
++++ b/shared/management/networkmap/envelope.go
+@@ -4,7 +4,9 @@
+ 	"context"
+ 	"encoding/base64"
+ 	"fmt"
++	"runtime"
+ 
++	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
+ 	"github.com/netbirdio/netbird/shared/management/proto"
+ 	"github.com/netbirdio/netbird/shared/management/types"
+ )
+@@ -56,6 +58,10 @@
+ 	localPeer := components.Peers[canonicalKey]
+ 	if localPeer == nil {
+ 		return nil, fmt.Errorf("receiving peer (wg_key prefix %q) not found among %d decoded peers — components have no PeerID, Calculate would return empty", trimKey(localPeerKey), len(components.Peers))
++	}
++	// This binary understands routed sources; older clients are not sent those policies.
++	if runtime.GOOS == "linux" && !localPeer.HasCapability(nmdata.RoutedSourceCapability) {
++		localPeer.Meta.Capabilities = append(localPeer.Meta.Capabilities, nmdata.RoutedSourceCapability)
+ 	}
+ 	components.PeerID = canonicalKey
+ 	components.SkipRouteFirewallRules = skipRouteFirewallRules
+diff --git a/management/internals/shared/grpc/components_encoder.go b/management/internals/shared/grpc/components_encoder.go
+--- a/management/internals/shared/grpc/components_encoder.go
++++ b/management/internals/shared/grpc/components_encoder.go
+@@ -247,6 +247,12 @@
+ 			if r == nil || !r.Enabled {
+ 				continue
+ 			}
++			if nmdata.IsRoutedSource(r.SourceResource) {
++				target := e.components.Peers[e.components.PeerID]
++				if target == nil || !target.HasCapability(nmdata.RoutedSourceCapability) || !nmdata.ValidRoutedSourceRule(r, pol.SourcePostureChecks) || e.routeSourceToProto(r.SourceResource) == nil {
++					continue
++				}
++			}
+ 			out = append(out, e.encodePolicyRule(pol, r))
+ 		}
+ 	}
+@@ -378,6 +384,9 @@
+ // today (Calculate's resource-typed rule path consults SourceResource only
+ // for "peer" — other types fall through to group-based lookup).
+ func (e *componentEncoder) resourceToProto(r nmdata.Resource) *proto.ResourceCompact {
++	if nmdata.IsRoutedSource(r) {
++		return e.routeSourceToProto(r)
++	}
+ 	if !types.ResourceType(r.Type).Valid() || r.ID == "" {
+ 		return nil
+ 	}
+@@ -401,6 +410,21 @@
+ 	out.Id = publicID
+ 
+ 	return out
++}
++
++// routeSourceToProto translates the route ID to the same public ID used by RouteRaw.
++func (e *componentEncoder) routeSourceToProto(resource nmdata.Resource) *proto.ResourceCompact {
++	id, prefix, ok := nmdata.ParseRoutedSource(resource)
++	if !ok {
++		return nil
++	}
++	for _, route := range e.components.Routes {
++		if route != nil && route.ID == id && route.PublicID != "" && nmdata.EligibleRoutedSource(route, prefix) {
++			ref := nmdata.RoutedSourceResource(route.PublicID, prefix)
++			return &proto.ResourceCompact{Type: ref.Type, Id: ref.ID}
++		}
++	}
++	return nil
+ }
+ 
+ // postureCheckSeqs translates a slice of posture-check xids to their
+diff --git a/management/server/policy.go b/management/server/policy.go
+--- a/management/server/policy.go
++++ b/management/server/policy.go
+@@ -15,6 +15,7 @@
+ 	"github.com/netbirdio/netbird/management/server/activity"
+ 	"github.com/netbirdio/netbird/management/server/affectedpeers"
+ 	"github.com/netbirdio/netbird/management/server/posture"
++	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
+ 	"github.com/netbirdio/netbird/shared/management/status"
+ )
+ 
+@@ -170,6 +171,14 @@
+ // validatePolicy validates the policy and its rules. For updates it returns
+ // the existing policy loaded from the store so callers can avoid a second read.
+ func validatePolicy(ctx context.Context, transaction store.Store, accountID string, policy *types.Policy) (*types.Policy, error) {
++	if policy == nil {
++		return nil, status.Errorf(status.InvalidArgument, "nil policy")
++	}
++	for _, rule := range policy.Rules {
++		if rule == nil {
++			return nil, status.Errorf(status.InvalidArgument, "nil policy rule")
++		}
++	}
+ 	var existingPolicy *types.Policy
+ 	if policy.ID != "" {
+ 		var err error
+@@ -205,6 +214,21 @@
+ 	}
+ 
+ 	for i, rule := range policy.Rules {
++		if nmdata.IsRoutedSource(nmdata.Resource{ID: rule.DestinationResource.ID, Type: string(rule.DestinationResource.Type)}) {
++			return nil, status.Errorf(status.InvalidArgument, "routed subnets are supported only as policy sources")
++		}
++		source := nmdata.Resource{ID: rule.SourceResource.ID, Type: string(rule.SourceResource.Type)}
++		routedSource := nmdata.IsRoutedSource(source)
++		if routedSource && policy.Enabled && rule.Enabled {
++			if !rule.ValidRoutedSourceRule(policy.SourcePostureChecks) {
++				return nil, status.Errorf(status.InvalidArgument, "routed source requires a one-way accept rule to peers, without posture checks or identity-based access")
++			}
++			id, prefix, _ := nmdata.ParseRoutedSource(source)
++			route, err := transaction.GetRouteByID(ctx, store.LockingStrengthNone, accountID, id)
++			if err != nil || route == nil || !nmdata.EligibleRoutedSource(types.TwinRoute(route), prefix) {
++				return nil, status.Errorf(status.InvalidArgument, "selected routed source must be an enabled, non-masqueraded IPv4 subnet with one explicit routing peer")
++			}
++		}
+ 		ruleCopy := rule.Copy()
+ 		if ruleCopy.ID == "" {
+ 			ruleCopy.ID = policy.ID // TODO: when policy can contain multiple rules, need refactor
+@@ -213,6 +237,9 @@
+ 
+ 		ruleCopy.Sources = getValidGroupIDs(groups, ruleCopy.Sources)
+ 		ruleCopy.Destinations = getValidGroupIDs(groups, ruleCopy.Destinations)
++		if routedSource && policy.Enabled && rule.Enabled && !ruleCopy.ValidRoutedSourceRule(policy.SourcePostureChecks) {
++			return nil, status.Errorf(status.InvalidArgument, "routed source requires a valid destination peer or group")
++		}
+ 		policy.Rules[i] = ruleCopy
+ 	}
+ 
+diff --git a/management/server/types/account_networkmapdata.go b/management/server/types/account_networkmapdata.go
+--- a/management/server/types/account_networkmapdata.go
++++ b/management/server/types/account_networkmapdata.go
+@@ -283,6 +283,12 @@
+ 	}
+ }
+ 
++// ValidRoutedSourceRule validates the routed-source policy against the
++// same constraints used by both network map calculators.
++func (r *PolicyRule) ValidRoutedSourceRule(postureChecks []string) bool {
++	return nmdata.ValidRoutedSourceRule(twinRule(r), postureChecks)
++}
++
+ func twinRule(r *PolicyRule) *nmdata.PolicyRule {
+ 	if r == nil {
+ 		return nil
+diff --git a/management/server/types/account.go b/management/server/types/account.go
+--- a/management/server/types/account.go
++++ b/management/server/types/account.go
+@@ -924,7 +924,7 @@
+ 		}
+ 
+ 		for _, rule := range policy.Rules {
+-			if !rule.Enabled || rule.Action != PolicyTrafficActionAccept {
++			if rule == nil || !rule.Enabled || rule.Action != PolicyTrafficActionAccept || nmdata.IsRoutedSource(twinResource(rule.SourceResource)) {
+ 				continue
+ 			}
+ 
+@@ -977,6 +977,9 @@
+ 
+ 		for _, policy := range account.Policies {
+ 			for _, rule := range policy.Rules {
++				if rule == nil || nmdata.IsRoutedSource(twinResource(rule.SourceResource)) {
++					continue
++				}
+ 				exist := slices.ContainsFunc(rule.Destinations, func(groupID string) bool {
+ 					return groupID == group.ID
+ 				})
+@@ -1049,6 +1052,9 @@
+ 				continue
+ 			}
+ 
++			if nmdata.IsRoutedSource(twinResource(rule.SourceResource)) {
++				continue
++			}
+ 			if rule.DestinationResource.ID == resourceId {
+ 				resourceAppliedPolicies = append(resourceAppliedPolicies, policy)
+ 				break
+diff --git a/shared/management/networkmap/networkmapcompute.go b/shared/management/networkmap/networkmapcompute.go
+--- a/shared/management/networkmap/networkmapcompute.go
++++ b/shared/management/networkmap/networkmapcompute.go
+@@ -399,7 +399,9 @@
+ 				}
+ 			}
+ 
+-			authReqs.collectFor(rule, peerSSHEnabled, peerInSources, peerInDestinations)
++			if !nmdata.IsRoutedSource(rule.SourceResource) {
++				authReqs.collectFor(rule, peerSSHEnabled, peerInSources, peerInDestinations)
++			}
+ 		}
+ 		if policyRelevant {
+ 			relevantPolicies = append(relevantPolicies, policy)
+diff --git a/shared/management/networkmap/routed_source_test.go b/shared/management/networkmap/routed_source_test.go
+new file mode 100644
+--- /dev/null
++++ b/shared/management/networkmap/routed_source_test.go
+@@ -0,0 +1,166 @@
++package networkmap_test
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"runtime"
++	"testing"
++
++	"github.com/netbirdio/netbird/shared/management/networkmap"
++	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
++	"github.com/netbirdio/netbird/shared/netiputil"
++	"github.com/stretchr/testify/require"
++)
++
++func TestRoutedSourcePolicy(t *testing.T) {
++	if runtime.GOOS != "linux" {
++		t.Skip("routed-source capability is currently advertised on Linux only")
++	}
++	prefix := netip.MustParsePrefix("10.231.40.0/22")
++	for _, tc := range []struct {
++		name   string
++		change func(*nmdata.Policy, *nmdata.Route, *nmdata.Peer)
++		want   bool
++	}{
++		{"valid", func(*nmdata.Policy, *nmdata.Route, *nmdata.Peer) {}, true},
++		{"old client", func(_ *nmdata.Policy, _ *nmdata.Route, p *nmdata.Peer) {
++			p.Meta.Capabilities = []int32{nmdata.PeerCapabilitySourcePrefixes}
++		}, false},
++		{"disabled", func(p *nmdata.Policy, _ *nmdata.Route, _ *nmdata.Peer) { p.Enabled = false }, false},
++		{"route disabled", func(_ *nmdata.Policy, r *nmdata.Route, _ *nmdata.Peer) { r.Enabled = false }, false},
++		{"masquerade", func(_ *nmdata.Policy, r *nmdata.Route, _ *nmdata.Peer) { r.Masquerade = true }, false},
++		{"route changed", func(_ *nmdata.Policy, r *nmdata.Route, _ *nmdata.Peer) {
++			r.Network = netip.MustParsePrefix("10.231.0.0/16")
++		}, false},
++		{"route not distributed", func(_ *nmdata.Policy, r *nmdata.Route, _ *nmdata.Peer) { r.Groups = []string{"absent-group"} }, false},
++		{"wrong destination", func(p *nmdata.Policy, _ *nmdata.Route, _ *nmdata.Peer) { p.Rules[0].Destinations = []string{"gateway"} }, false},
++		{"bidirectional", func(p *nmdata.Policy, _ *nmdata.Route, _ *nmdata.Peer) { p.Rules[0].Bidirectional = true }, false},
++		{"posture", func(p *nmdata.Policy, _ *nmdata.Route, _ *nmdata.Peer) {
++			p.SourcePostureChecks = []string{"unknown-posture"}
++		}, false},
++		{"invalid port", func(p *nmdata.Policy, _ *nmdata.Route, _ *nmdata.Peer) {
++			p.Rules[0].Protocol = "tcp"
++			p.Rules[0].Ports = []string{"65536"}
++		}, false},
++		{"native ssh", func(p *nmdata.Policy, _ *nmdata.Route, _ *nmdata.Peer) { p.Rules[0].Protocol = "netbird-ssh" }, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			c, key := buildSmokeComponents(t)
++			pi := c.Peers[c.PeerID]
++			pi.Meta.Capabilities = []int32{nmdata.PeerCapabilitySourcePrefixes, nmdata.RoutedSourceCapability}
++			c.Groups = map[string]*nmdata.Group{
++				"field":   {ID: "field", PublicID: "1", Name: "Field", Peers: []string{"peer-A"}},
++				"gateway": {ID: "gateway", PublicID: "2", Name: "Gateway", Peers: []string{"peer-B"}},
++			}
++			c.Policies[0].Rules[0].Sources = []string{"gateway"}
++			c.Policies[0].Rules[0].Destinations = []string{"field"}
++			c.Policies[0].Rules[0].Bidirectional = false
++			r := &nmdata.Route{
++				ID: "route-management", PublicID: "route-public", NetID: "management",
++				Network: prefix, NetworkType: nmdata.NetworkTypeIPv4,
++				Enabled: true, Peer: "peer-B", Groups: []string{"field"},
++			}
++			policy := &nmdata.Policy{
++				ID: "source", PublicID: "2", Enabled: true,
++				Rules: []*nmdata.PolicyRule{{
++					ID: "source-rule", Enabled: true, Action: "accept", Protocol: "icmp",
++					SourceResource: nmdata.RoutedSourceResource(r.ID, prefix),
++					Destinations:   []string{"field"},
++				}},
++			}
++			tc.change(policy, r, pi)
++			c.Routes = []*nmdata.Route{r}
++			c.Policies = append(c.Policies, policy)
++			legacy := c.Calculate(context.Background())
++			n := 0
++			for _, rule := range legacy.FirewallRules {
++				if rule.SourcePrefix == prefix {
++					n++
++					require.Equal(t, 0, rule.Direction)
++					require.Equal(t, "icmp", rule.Protocol)
++				}
++			}
++			require.Equal(t, tc.want, n == 1)
++			require.Len(t, legacy.Peers, 1, "must not create extra peers")
++			result := roundTripComponents(t, c, key)
++			n = 0
++			for _, rule := range result.NetworkMap.FirewallRules {
++				for _, raw := range rule.SourcePrefixes {
++					actual, err := netiputil.DecodePrefix(raw)
++					require.NoError(t, err)
++					if actual == prefix {
++						n++
++					}
++				}
++			}
++			require.Equal(t, tc.want, n == 1, "component map and legacy map must agree")
++			for _, rule := range networkmap.ToProtocolFirewallRules(legacy.FirewallRules, false, false) {
++				require.NotEmpty(t, rule.PeerIP, "old clients must never receive a routed source")
++			}
++		})
++	}
++}
++
++// TestRoutedSourcePeerIsolation exercises pruning of account data, not just
++// prebuilt components. Two field devices may accept office traffic without
++// ever becoming each other's WireGuard peers.
++func TestRoutedSourcePeerIsolation(t *testing.T) {
++	prefix := netip.MustParsePrefix("10.231.40.0/22")
++	for _, mode := range []string{"valid", "gateway policy removed", "overlapping route", "expired gateway"} {
++		t.Run(mode, func(t *testing.T) {
++			piA, piB, gw, other := newPeer("pi-a", 2), newPeer("pi-b", 3), newPeer("gateway", 1), newPeer("other", 4)
++			for _, p := range []*nmdata.Peer{piA, piB, gw, other} {
++				p.Key = randomWgKey(t)
++				p.Meta.Capabilities = []int32{nmdata.PeerCapabilitySourcePrefixes, nmdata.RoutedSourceCapability}
++			}
++			nmd := newNMD(piA, piB, gw, other)
++			nmd.Network.Net = net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
++			addGroup(nmd, "field", piA.ID, piB.ID).PublicID = "1"
++			addGroup(nmd, "gateways", gw.ID).PublicID = "2"
++			addGroup(nmd, "other-gateway", other.ID).PublicID = "3"
++			route := &nmdata.Route{ID: "office", PublicID: "public-office", NetworkType: nmdata.NetworkTypeIPv4, Network: prefix, Enabled: true, Peer: gw.ID, Groups: []string{"field"}}
++			nmd.Routes = []*nmdata.Route{route}
++			gatewayRule := newRule([]string{"gateways"}, []string{"field"})
++			gatewayRule.Bidirectional = false
++			gatewayPolicy := newPolicy("gateway-policy", gatewayRule)
++			gatewayPolicy.PublicID = "1"
++			srcRule := newRule(nil, []string{"field"})
++			srcRule.SourceResource = nmdata.RoutedSourceResource(route.ID, prefix)
++			srcRule.Bidirectional = false
++			srcRule.Protocol = "tcp"
++			srcRule.Ports = []string{"22"}
++			srcPolicy := newPolicy("routed-policy", srcRule)
++			srcPolicy.PublicID = "2"
++			nmd.Policies = []*nmdata.Policy{gatewayPolicy, srcPolicy}
++			switch mode {
++			case "gateway policy removed":
++				gatewayPolicy.Enabled = false
++			case "overlapping route":
++				nmd.Routes = append(nmd.Routes, &nmdata.Route{ID: "overlap", PublicID: "public-overlap", NetworkType: nmdata.NetworkTypeIPv4, Network: netip.MustParsePrefix("10.231.41.0/24"), Enabled: true, Peer: other.ID, Groups: []string{"field"}})
++				p := newPolicy("other-policy", newRule([]string{"other-gateway"}, []string{"field"}))
++				p.PublicID = "3"
++				nmd.Policies = append(nmd.Policies, p)
++			case "expired gateway":
++				gw.StatusLoginExpired = true
++			}
++			for _, pi := range []*nmdata.Peer{piA, piB} {
++				c := compute(nmd, pi.ID)
++				m := c.Calculate(context.Background())
++				for _, peer := range m.Peers {
++					require.NotContains(t, []string{piA.ID, piB.ID}, peer.ID)
++				}
++				found := false
++				for _, rule := range m.FirewallRules {
++					if rule.SourcePrefix == prefix {
++						found = true
++						require.Equal(t, "22", rule.Port)
++						require.Equal(t, "tcp", rule.Protocol)
++						require.Equal(t, 0, rule.Direction)
++					}
++				}
++				require.Equal(t, mode == "valid", found)
++			}
++		})
++	}
++}
+diff --git a/client/internal/acl/grouping_test.go b/client/internal/acl/grouping_test.go
+--- a/client/internal/acl/grouping_test.go
++++ b/client/internal/acl/grouping_test.go
+@@ -316,3 +316,21 @@
+ 	acl.ApplyFiltering(netmap2, false)
+ 	require.Equal(t, 0, len(acl.peerRulesPairs), "retry should succeed")
+ }
++
++// TestExtractRuleSourcesPreservesSubnet checks that a routed CIDR reaches the
++// firewall intact, rather than being silently narrowed to the network address.
++func TestExtractRuleSourcesPreservesSubnet(t *testing.T) {
++	want := netip.MustParsePrefix("10.231.40.0/22")
++	raw, err := netiputil.EncodePrefix(want)
++	require.NoError(t, err)
++	sources, err := extractRuleSources(&mgmProto.FirewallRule{SourcePrefixes: [][]byte{raw}})
++	require.NoError(t, err)
++	require.Equal(t, []netip.Prefix{want}, sources)
++	require.True(t, sources[0].Contains(netip.MustParseAddr("10.231.41.11")))
++	require.False(t, sources[0].Contains(netip.MustParseAddr("10.231.44.47")))
++	_, err = extractRuleSources(&mgmProto.FirewallRule{SourcePrefixes: [][]byte{{10, 231, 40, 0, 33}}})
++	require.Error(t, err)
++	sources, err = extractRuleSources(&mgmProto.FirewallRule{PeerIP: "100.64.12.1"})
++	require.NoError(t, err)
++	require.Equal(t, []netip.Prefix{netip.MustParsePrefix("100.64.12.1/32")}, sources)
++}
+diff --git a/management/server/routed_source_policy_test.go b/management/server/routed_source_policy_test.go
+new file mode 100644
+--- /dev/null
++++ b/management/server/routed_source_policy_test.go
+@@ -0,0 +1,65 @@
++package server
++
++import (
++	"context"
++	"net/netip"
++	"testing"
++
++	"github.com/netbirdio/netbird/management/server/store"
++	"github.com/netbirdio/netbird/management/server/types"
++	"github.com/netbirdio/netbird/route"
++	"github.com/netbirdio/netbird/shared/management/status"
++	"github.com/stretchr/testify/require"
++	"go.uber.org/mock/gomock"
++)
++
++func TestValidateRoutedSourcePolicy(t *testing.T) {
++	for _, tc := range []struct {
++		name         string
++		change       func(*types.Policy, *route.Route)
++		expectLookup bool
++		missing      bool
++		valid        bool
++	}{
++		{"valid", func(*types.Policy, *route.Route) {}, true, false, true},
++		{"disabled can be edited after route removal", func(p *types.Policy, _ *route.Route) { p.Enabled = false }, false, false, true},
++		{"wrong account or missing route", func(*types.Policy, *route.Route) {}, true, true, false},
++		{"masquerading", func(_ *types.Policy, r *route.Route) { r.Masquerade = true }, true, false, false},
++		{"wrong CIDR", func(_ *types.Policy, r *route.Route) { r.Network = netip.MustParsePrefix("10.231.0.0/16") }, true, false, false},
++		{"two-way", func(p *types.Policy, _ *route.Route) { p.Rules[0].Bidirectional = true }, false, false, false},
++		{"posture check", func(p *types.Policy, _ *route.Route) { p.SourcePostureChecks = []string{"posture"} }, false, false, false},
++		{"mixed sources", func(p *types.Policy, _ *route.Route) { p.Rules[0].Sources = []string{"field"} }, false, false, false},
++		{"malformed source", func(p *types.Policy, _ *route.Route) { p.Rules[0].SourceResource.ID = "route:invalid" }, false, false, false},
++		{"non-peer destination", func(p *types.Policy, _ *route.Route) {
++			p.Rules[0].Destinations = nil
++			p.Rules[0].DestinationResource = types.Resource{ID: "other", Type: types.ResourceTypeSubnet}
++		}, false, false, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			p := &types.Policy{Name: "Office to field", Enabled: true, Rules: []*types.PolicyRule{{
++				Enabled: true, Action: types.PolicyTrafficActionAccept, Protocol: types.PolicyRuleProtocolICMP,
++				SourceResource: types.Resource{ID: "route:office:10.231.40.0/22", Type: types.ResourceTypeSubnet},
++				Destinations:   []string{"field"},
++			}}}
++			r := &route.Route{ID: "office", Enabled: true, Peer: "gateway", NetworkType: route.IPv4Network, Network: netip.MustParsePrefix("10.231.40.0/22")}
++			tc.change(p, r)
++			mockStore := store.NewMockStore(gomock.NewController(t))
++			mockStore.EXPECT().GetGroupsByIDs(gomock.Any(), store.LockingStrengthNone, "account", gomock.Any()).Return(map[string]*types.Group{"field": {ID: "field"}}, nil)
++			mockStore.EXPECT().GetPostureChecksByIDs(gomock.Any(), store.LockingStrengthNone, "account", gomock.Any()).Return(nil, nil)
++			if tc.expectLookup {
++				call := mockStore.EXPECT().GetRouteByID(gomock.Any(), store.LockingStrengthNone, "account", "office")
++				if tc.missing {
++					call.Return(nil, status.NewRouteNotFoundError("office"))
++				} else {
++					call.Return(r, nil)
++				}
++			}
++			_, err := validatePolicy(context.Background(), mockStore, "account", p)
++			if tc.valid {
++				require.NoError(t, err)
++			} else {
++				require.Error(t, err)
++			}
++		})
++	}
++}

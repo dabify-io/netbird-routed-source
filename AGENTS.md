@@ -1,0 +1,5 @@
+# NetBird routed-source patch kit
+
+Read the pinned upstream NetBird and dashboard AGENTS.md files and applicable nested guides before changing upstream code. Fetch sources with scripts/bootstrap.sh; use fresh checkouts and keep changes reproducible in the patches. Never commit upstream worktrees, build outputs, credentials, actual infrastructure addresses or provisioning data.
+
+Preserve ordinary peer isolation, explicit route ownership, target membership, client capability negotiation and fail-closed behavior. Never weaken TLS, WireGuard identity/AllowedIPs or default access controls. Do not introduce migrations, change generated code or dependencies, broaden supported types, publish publicly, or deploy to a live server without explicit review and approval. Run regression and upstream lint, visual and integration checks where available. Verify release artifacts before publishing. Use only fictional network fixtures. Respect upstream BSD and AGPL licenses and include corresponding source with distributed server/dashboard binaries.

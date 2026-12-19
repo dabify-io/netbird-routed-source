@@ -1,0 +1,138 @@
+name: Build NetBird Routed Source
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - name: Fetch and patch pinned sources
+        run: bash scripts/bootstrap.sh
+      - name: Archive patched corresponding source
+        run: bash scripts/archive-sources.sh
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.12'
+          cache-dependency-path: upstream/netbird/go.sum
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: upstream/dashboard/package-lock.json
+      - name: Regression tests
+        run: bash scripts/test.sh
+      - name: Test Debian service hooks and installer
+        run: |
+          bash scripts/test-debian-hooks.sh
+          bash scripts/test-installer.sh
+      - name: Build binaries and container images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/build.sh
+      - name: Create Debian packages from the already-built ARM binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/package-client-deb.sh upstream/netbird dist/netbird-linux-arm64 arm64 dist
+          bash scripts/package-client-deb.sh upstream/netbird dist/netbird-linux-armv7 armhf dist
+          cp source-dist/source-*.tar.gz dist/
+          cp MIKROTIK.md scripts/DEBIAN-PACKAGES.md dist/
+          cp LICENSES/NetBird.txt dist/NetBird-LICENSE.txt
+          sed "s|@RELEASE_REPOSITORY@|$GITHUB_REPOSITORY|g" install.sh > dist/install.sh
+          bash -n dist/install.sh
+          cd dist
+          sha256sum -- netbird-* netbird_*.deb source-*.tar.gz install.sh MIKROTIK.md DEBIAN-PACKAGES.md NetBird-LICENSE.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: netbird-routed-source-0.85.2
+          path: dist/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 14
+
+  publish:
+    name: Publish Debian packages and MikroTik images
+    needs: build
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    concurrency:
+      group: netbird-unified-release
+      cancel-in-progress: false
+    env:
+      RELEASE_TAG: v0.85.2-routed-source.2
+      DEB_VERSION: 0.85.2+routed.source.2-1
+      RELEASE_VERSION: 0.85.2-routed.source.2-1
+    steps:
+      - name: Retrieve successful build
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: netbird-routed-source-0.85.2
+          path: downloaded
+      - name: Verify and prepare release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd downloaded
+          sha256sum -c SHA256SUMS
+          mkdir ../release-assets
+          for arch in arm64 armhf; do
+            package="netbird_${DEB_VERSION}_${arch}.deb"
+            test -f "$package"
+            test "$(dpkg-deb -f "$package" Package)" = netbird
+            test "$(dpkg-deb -f "$package" Architecture)" = "$arch"
+            test "$(dpkg-deb -f "$package" Version)" = "$DEB_VERSION"
+            mv -- "$package" "../release-assets/netbird_${RELEASE_VERSION}_${arch}.deb"
+          done
+          for image in netbird-server netbird-management netbird-dashboard; do
+            archive="$image-amd64.tar"
+            test -s "$archive"
+            mv -- "$archive" ../release-assets/
+          done
+          for asset in install.sh MIKROTIK.md DEBIAN-PACKAGES.md NetBird-LICENSE.txt source-netbird.tar.gz source-dashboard.tar.gz source-build-kit.tar.gz; do
+            test -s "$asset"
+            mv -- "$asset" ../release-assets/
+          done
+          cd ../release-assets
+          sha256sum -- *.deb *.tar *.tar.gz install.sh MIKROTIK.md DEBIAN-PACKAGES.md NetBird-LICENSE.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Create immutable-version GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Create a tag on this exact build commit. Never overwrite a
+          # previously published version or silently move its tag.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f "ref=refs/tags/$RELEASE_TAG" \
+            -f "sha=$GITHUB_SHA" --jq '.ref'
+
+          gh release create "$RELEASE_TAG" \
+            "release-assets/netbird_${RELEASE_VERSION}_arm64.deb" \
+            "release-assets/netbird_${RELEASE_VERSION}_armhf.deb" \
+            release-assets/netbird-server-amd64.tar \
+            release-assets/netbird-management-amd64.tar \
+            release-assets/netbird-dashboard-amd64.tar \
+            release-assets/install.sh \
+            release-assets/MIKROTIK.md \
+            release-assets/DEBIAN-PACKAGES.md \
+            release-assets/NetBird-LICENSE.txt \
+            release-assets/source-netbird.tar.gz \
+            release-assets/source-dashboard.tar.gz \
+            release-assets/source-build-kit.tar.gz \
+            release-assets/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "NetBird Routed Source 0.85.2-routed-source.2" \
+            --notes "Unofficial NetBird routed-source build: ARM64 and ARMv7 Debian packages plus AMD64 MikroTik CHR server, standalone management alternative, and dashboard images. Verify SHA256SUMS before installing. Use the combined server OR standalone management container, not both. Includes the installer, MikroTik guide, license notice and corresponding source. Pilot the Debian install before fleet rollout." \
+            --prerelease \
+            --latest=false
