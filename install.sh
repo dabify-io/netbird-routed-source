@@ -39,7 +39,7 @@ case "$arch" in
 esac
 repo=${NETBIRD_REPOSITORY:-@RELEASE_REPOSITORY@}
 [[ $repo =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/netbird-routed-source$ ]] || fail 'Set NETBIRD_REPOSITORY to the trusted owner/netbird-routed-source repository.'
-tag=${NETBIRD_RELEASE:-v0.85.2-routed-source.2}
+tag=${NETBIRD_RELEASE:-v0.85.2-routed-source.3}
 [[ $tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-routed-source\.([0-9]+)$ ]] || fail 'Invalid release tag; expected vX.Y.Z-routed-source.N.'
 version=${BASH_REMATCH[1]}; revision=${BASH_REMATCH[2]}
 deb_version="$version+routed.source.$revision-1"

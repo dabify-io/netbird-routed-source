@@ -2,7 +2,7 @@
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 dist="$root/dist"
-version=0.85.2-routed-source.2
+version=0.85.2-routed-source.3
 flags="-s -w -X github.com/netbirdio/netbird/version.version=$version"
 if [[ -e "$dist" ]]; then
   echo "Refusing to overwrite $dist; use a fresh checkout." >&2

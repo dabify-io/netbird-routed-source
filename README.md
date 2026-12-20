@@ -14,6 +14,14 @@ A routing peer can forward LAN packets without masquerading, but the destination
 
 Use the matching patched server, dashboard and destination Linux agent. The routing peer may remain stock if it is not also a destination. Advertise the exact source IPv4 subnet through a single explicitly authorized routing peer, disable route masquerade, distribute the route to the destination group, and create a narrow ordinary gateway-to-device policy. Add a one-way **Routed subnet source** policy for that route with only the required protocol and ports. Remove broad All-to-All access if peer isolation is required.
 
+## Sequential peer IPv4 allocation
+
+Starting with release `v0.85.2-routed-source.3`, new and existing accounts default to sequential IPv4 allocation. New peers receive the lowest free address in their account's configured IPv4 range. Deleted peers' addresses can be reused; network, broadcast and internal DNS resolver addresses are reserved. The existing database uniqueness constraint is preserved and registrations select addresses within the insertion transaction.
+
+To choose a different strategy, open **Settings → Networks → Peer IPv4 Allocation**, select **Sequential** or **Random**, and click **Save Changes**. Switching modes does not renumber existing peers or alter IPv6 allocation. Changing the **Network Range** itself still uses the upstream reallocation behavior; do not change it if you want to preserve assigned addresses.
+
+The setting is saved in the management database and exposed as `peer_ip_allocation_mode` (`"sequential"` or `"random"`) through the account settings REST API. Older API clients that omit it do not reset it. Upgrade the management/server and dashboard together; no client update is required solely for this allocation feature. Back up the database before upgrading and pilot with console access.
+
 ## Build and release
 
 Run **Actions → Build NetBird Routed Source → Run workflow** on the default branch. The workflow fetches [NetBird](https://github.com/netbirdio/netbird) at 4e4ed365f7691babb7a44d5d5be85a70784ea8a9 and [Dashboard](https://github.com/netbirdio/dashboard) at a511ae95e09c5f1dfcde9e875ad98697aef5a606, applies the patches, runs regression tests, builds images and binaries, packages ARM clients and publishes the versioned prerelease with installer, checksums and corresponding source archives. No personal credentials are needed; GitHub supplies its ephemeral workflow token. Existing release tags are not overwritten.

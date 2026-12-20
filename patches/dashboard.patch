@@ -1,139 +1,267 @@
-diff --git a/src/modules/access-control/routedSource.ts b/src/modules/access-control/routedSource.ts
+diff --git a/e2e/tests/routed-subnet-source.spec.ts b/e2e/tests/routed-subnet-source.spec.ts
 new file mode 100644
+index 0000000..c9f6ceb
 --- /dev/null
-+++ b/src/modules/access-control/routedSource.ts
-@@ -0,0 +1,58 @@
-+import type { PolicyRuleResource } from "@/interfaces/Policy";
-+import type { Route } from "@/interfaces/Route";
++++ b/e2e/tests/routed-subnet-source.spec.ts
+@@ -0,0 +1,55 @@
++import { navigateTo } from "../helpers/auth";
++import { expect, test } from "../helpers/fixtures";
 +
-+const marker = "route:";
++test("Routed subnet source locks the access direction @access-control", async ({
++  dashboardAsOwner: page,
++}) => {
++  // Test the UI contract without installing a live agent on the test runner.
++  // The actual server validation and map round-trip have separate Go tests.
++  await page.route("**/api/instance/version", async (route) => {
++    await route.fulfill({
++      json: { management_current_version: "0.85.2-routed-source.3" },
++    });
++  });
++  await page.route("**/api/routes", async (route) => {
++    if (route.request().method() !== "GET") return route.continue();
++    await route.fulfill({
++      json: [
++        {
++          id: "route-office",
++          network_id: "Office management",
++          network: "10.231.40.0/22",
++          enabled: true,
++          masquerade: false,
++          peer: "gateway",
++          groups: [],
++        },
++        {
++          id: "route-ineligible",
++          network_id: "Masqueraded route",
++          network: "10.232.0.0/24",
++          enabled: true,
++          masquerade: true,
++          peer: "gateway",
++          groups: [],
++        },
++      ],
++    });
++  });
++  await navigateTo(page, "/access-control");
++  await page.getByTestId("open-add-policy").click();
++  await page.getByTestId("routed-source-select").click();
++  await expect(
++    page.getByRole("option", { name: "Office management – 10.231.40.0/22" }),
++  ).toBeVisible();
++  await expect(
++    page.getByRole("option", { name: /Masqueraded route/ }),
++  ).toHaveCount(0);
++  await page
++    .getByRole("option", { name: "Office management – 10.231.40.0/22" })
++    .click();
++  await expect(page.getByTestId("policy-direction")).toBeDisabled();
++  await expect(page.getByTestId("source-group-selector")).toHaveCount(0);
++  await page.getByRole("button", { name: "Use peer or group instead" }).click();
++  await expect(page.getByTestId("source-group-selector")).toBeVisible();
++});
+diff --git a/e2e/tests/settings-networks.spec.ts b/e2e/tests/settings-networks.spec.ts
+index 9764a04..74e63de 100644
+--- a/e2e/tests/settings-networks.spec.ts
++++ b/e2e/tests/settings-networks.spec.ts
+@@ -1,7 +1,7 @@
+-import { test, expect } from "../helpers/fixtures";
++import { deleteGroupsByPrefix } from "../helpers/api";
+ import { navigateTo } from "../helpers/auth";
++import { expect,test } from "../helpers/fixtures";
+ import { generateRandomName } from "../helpers/utils";
+-import { deleteGroupsByPrefix } from "../helpers/api";
+ 
+ let trafficGroup = "";
+ let ipv6Group = "";
+@@ -33,6 +33,34 @@ test.describe.serial("Settings - Networks @settings", () => {
+     await expect(page.getByText("successfully updated").first()).toBeVisible();
+   });
+ 
++  test("Should persist the peer IPv4 allocation mode", async ({
++    dashboardAsOwner: page,
++  }) => {
++    await navigateTo(page, "/settings?tab=networks");
++    const allocation = page.getByTestId("peer-ip-allocation-mode");
++    await expect(page.getByTestId("network-range-input")).toBeVisible();
++    await expect(allocation).toBeVisible();
++    const original = (await allocation.innerText()).trim();
++    const other = original === "Sequential" ? "Random" : "Sequential";
++    const setMode = async (mode: string) => {
++      await allocation.click();
++      await page.getByRole("option", { name: mode, exact: true }).click();
++      await page.getByTestId("save-network-settings").click();
++      await expect(
++        page.getByText("successfully updated").first(),
++      ).toBeVisible();
++    };
++    try {
++      await setMode(other);
++      await page.reload();
++      await expect(allocation).toHaveText(other);
++    } finally {
++      if ((await allocation.innerText()).trim() !== original) {
++        await setMode(original);
++      }
++    }
++  });
 +
-+// The downstream server build advertises this exact version through the existing
-+// authenticated instance/version API. A stock server must never receive this
-+// downstream resource representation through the dashboard.
-+export function supportsRoutedSourceServer(version?: string): boolean {
-+  return version === "0.85.2-routed-source.2";
-+}
+   test("Should toggle DNS wildcard routing", async ({ dashboardAsOwner: page }) => {
+     await toggleAndRevert(page, "dns-wildcard-routing");
+   });
+diff --git a/src/app/(dashboard)/access-control/AccessControl.stories.tsx b/src/app/(dashboard)/access-control/AccessControl.stories.tsx
+index c1644ef..a9b5b73 100644
+--- a/src/app/(dashboard)/access-control/AccessControl.stories.tsx
++++ b/src/app/(dashboard)/access-control/AccessControl.stories.tsx
+@@ -191,3 +191,34 @@ export const NameAndDescriptionTab: Story = {
+     await findText("Name of the Rule");
+   },
+ };
 +
-+export function isRoutedSource(resource?: PolicyRuleResource): boolean {
-+  return resource?.id.startsWith(marker) ?? false;
-+}
++// An explicit subnet source must stay visible and force a one-way policy.
++export const RoutedSubnetSource: Story = {
++  parameters: {
++    api: {
++      "GET /instance/version": {
++        management_current_version: "0.85.2-routed-source.3",
++      },
++      "GET /routes": [
++        {
++          id: "route-office-management",
++          network_id: "Office management",
++          network: "10.231.40.0/22",
++          enabled: true,
++          masquerade: false,
++          peer: "router-1",
++          groups: [],
++        },
++      ],
++    },
++  },
++  play: async () => {
++    await ready();
++    await clickSelector("[data-testid='open-add-policy']");
++    await findText("Create New Access Control Policy");
++    await clickSelector("[data-testid='routed-source-select']");
++    await waitForPopup("listbox");
++    await clickText("Office management – 10.231.40.0/22");
++    await findText("Use peer or group instead");
++  },
++};
+diff --git a/src/app/(dashboard)/settings/Settings.stories.tsx b/src/app/(dashboard)/settings/Settings.stories.tsx
+index 14e825e..2e8dc0b 100644
+--- a/src/app/(dashboard)/settings/Settings.stories.tsx
++++ b/src/app/(dashboard)/settings/Settings.stories.tsx
+@@ -50,6 +50,26 @@ export const SetupKeys = shows("setup-keys", "Server provisioning");
+ export const Groups = shows("groups", "User Groups");
+ export const Permissions = shows("permissions", "Permissions");
+ export const Networks = shows("networks", "Networks");
 +
-+export function routedSourceLabel(resource?: PolicyRuleResource): string {
-+  return resource?.id.split(":")[2] || "Invalid routed subnet";
-+}
-+
-+/** Matches the server's canonical, non-default IPv4 prefix requirement. */
-+export function isCanonicalIPv4Subnet(network: string): boolean {
-+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(
-+    network,
-+  );
-+  if (!match) return false;
-+  const octets = match.slice(1, 5).map(Number);
-+  const bits = Number(match[5]);
-+  if (
-+    octets.some(
-+      (octet, index) => octet > 255 || String(octet) !== match[index + 1],
-+    ) ||
-+    bits < 1 ||
-+    bits > 32 ||
-+    String(bits) !== match[5]
-+  )
-+    return false;
-+  const addr = octets.reduce((value, octet) => value * 256 + octet, 0);
-+  return addr % 2 ** (32 - bits) === 0;
-+}
-+
-+export function routeToRoutedSource(
-+  route: Route,
-+): PolicyRuleResource | undefined {
-+  if (
-+    !route.id ||
-+    route.id.includes(":") ||
-+    !route.enabled ||
-+    route.masquerade ||
-+    !route.peer ||
-+    route.peer_groups?.length ||
-+    route.domains?.length ||
-+    !route.network ||
-+    !isCanonicalIPv4Subnet(route.network)
-+  )
-+    return undefined;
-+  return { type: "subnet", id: `route:${route.id}:${route.network}` };
-+}
-diff --git a/src/modules/access-control/routedSource.test.ts b/src/modules/access-control/routedSource.test.ts
-new file mode 100644
---- /dev/null
-+++ b/src/modules/access-control/routedSource.test.ts
-@@ -0,0 +1,64 @@
-+import { describe, expect, it } from "vitest";
-+import type { Route } from "@/interfaces/Route";
-+import {
-+  isCanonicalIPv4Subnet,
-+  isRoutedSource,
-+  routedSourceLabel,
-+  routeToRoutedSource,
-+  supportsRoutedSourceServer,
-+} from "./routedSource";
-+
-+const route: Route = {
-+  id: "route-1",
-+  enabled: true,
-+  description: "",
-+  network_id: "Office",
-+  peer: "gateway",
-+  network: "10.231.40.0/22",
-+  masquerade: false,
-+  groups: ["field"],
++const sequentialAccount = {
++  ...account,
++  settings: { ...account.settings, peer_ip_allocation_mode: "sequential" },
 +};
 +
-+describe("routed subnet source", () => {
-+  it("requires the patched server version", () => {
-+    expect(supportsRoutedSourceServer("0.85.2-routed-source.2")).toBe(true);
-+    for (const version of ["0.85.2", "0.85.3", "development", undefined])
-+      expect(supportsRoutedSourceServer(version)).toBe(false);
-+  });
-+  it("pins an explicit route reference to its CIDR", () => {
-+    const resource = routeToRoutedSource(route);
-+    expect(resource).toEqual({
-+      type: "subnet",
-+      id: "route:route-1:10.231.40.0/22",
-+    });
-+    expect(isRoutedSource(resource)).toBe(true);
-+    expect(routedSourceLabel(resource)).toBe("10.231.40.0/22");
-+    expect(isRoutedSource({ type: "peer", id: "peer-1" })).toBe(false);
-+  });
-+  it("rejects routes that are ineligible for source admission", () => {
-+    for (const change of [
-+      { enabled: false },
-+      { masquerade: true },
-+      { peer: undefined },
-+      { peer_groups: ["group"] },
-+      { domains: ["example.com"] },
-+      { network: "0.0.0.0/0" },
-+      { network: "10.231.41.0/22" },
-+      { network: "2001:db8::/32" },
-+      { network: "10.231.999.0/24" },
-+    ])
-+      expect(routeToRoutedSource({ ...route, ...change })).toBeUndefined();
-+  });
-+  it("accepts canonical IPv4 prefixes only", () => {
-+    expect(isCanonicalIPv4Subnet("10.1.2.3/32")).toBe(true);
-+    expect(isCanonicalIPv4Subnet("128.0.0.0/1")).toBe(true);
-+    for (const value of [
-+      "0.0.0.0/0",
-+      "01.2.3.0/24",
-+      "10.0.0.0/33",
-+      "10.0.1.0/16",
-+      "bad",
-+    ])
-+      expect(isCanonicalIPv4Subnet(value)).toBe(false);
-+  });
-+});
++export const NetworksPeerAllocation: Story = {
++  parameters: {
++    ...tab("networks"),
++    api: {
++      "GET /accounts": [sequentialAccount],
++      "GET /accounts/:id": sequentialAccount,
++    },
++  },
++  play: async () => {
++    await screen.findByTestId("peer-ip-allocation-mode");
++    await clickRole("combobox", "Peer IPv4 Allocation");
++    await role("option", "Random");
++  },
++};
+ export const Clients = shows("clients", "Clients");
+ export const Metrics = shows("metrics", "Metrics");
+ 
+diff --git a/src/components/ui/PolicyDirection.tsx b/src/components/ui/PolicyDirection.tsx
+index 38ac9b7..0cd0a48 100644
+--- a/src/components/ui/PolicyDirection.tsx
++++ b/src/components/ui/PolicyDirection.tsx
+@@ -6,6 +6,7 @@ import { PolicyRuleResource, Protocol } from "@/interfaces/Policy";
+ 
+ type Props = {
+   disabled?: boolean;
++  forceOneWay?: boolean;
+   value: Direction;
+   onChange: (value: Direction) => void;
+   className?: string;
+@@ -17,6 +18,7 @@ export type Direction = "bi" | "in" | "out";
+ 
+ export default function PolicyDirection({
+   disabled = false,
++  forceOneWay = false,
+   value,
+   onChange,
+   className,
+@@ -24,7 +26,7 @@ export default function PolicyDirection({
+   protocol,
+ }: Readonly<Props>) {
+   const toggleDirection = () => {
+-    if (protocol === "netbird-ssh") return;
++    if (disabled || forceOneWay || protocol === "netbird-ssh") return;
+     if (value == "bi") {
+       onChange("in");
+     } else {
+@@ -33,13 +35,13 @@ export default function PolicyDirection({
+   };
+ 
+   useEffect(() => {
+-    if (protocol === "netbird-ssh") {
++    if (forceOneWay || protocol === "netbird-ssh") {
+       onChange("in");
+       return;
+     }
+     if (disabled) onChange("bi");
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [disabled, protocol]);
++  }, [disabled, forceOneWay, protocol]);
+ 
+   const isNetworkResource =
+     !!destinationResource && destinationResource?.type !== "peer";
+@@ -74,11 +76,13 @@ export default function PolicyDirection({
+     <button
+       className={cn(
+         "flex flex-col gap-2 mt-[23px] cursor-pointer select-none",
+-        (disabled || protocol === "netbird-ssh") &&
++        (disabled || forceOneWay || protocol === "netbird-ssh") &&
+           "opacity-50 pointer-events-none",
+         "hover:opacity-80 transition-all",
+         className,
+       )}
++      type="button"
++      disabled={disabled || forceOneWay || protocol === "netbird-ssh"}
+       onClick={toggleDirection}
+       data-testid={"policy-direction"}
+     >
+diff --git a/src/interfaces/Account.ts b/src/interfaces/Account.ts
+index 4db5510..d98829a 100644
+--- a/src/interfaces/Account.ts
++++ b/src/interfaces/Account.ts
+@@ -33,6 +33,7 @@ export interface Account {
+     metrics_push_enabled?: boolean;
+     pq_mlkem_mode?: PostQuantumMode;
+     peer_hostname_collision_rejected?: boolean;
++    peer_ip_allocation_mode?: PeerIPAllocationMode;
+     local_auth_disabled?: boolean;
+     local_mfa_enabled?: boolean;
+     ipv6_enabled_groups?: string[];
+@@ -75,4 +76,6 @@ export enum DomainValidationStatus {
+   FAILED = "failed",
+ }
+ 
++export type PeerIPAllocationMode = "random" | "sequential";
++
+ export type PostQuantumMode = "off" | "permissive" | "strict";
 diff --git a/src/modules/access-control/AccessControlModal.tsx b/src/modules/access-control/AccessControlModal.tsx
+index 8bb4aa0..18d6000 100644
 --- a/src/modules/access-control/AccessControlModal.tsx
 +++ b/src/modules/access-control/AccessControlModal.tsx
-@@ -29,6 +29,7 @@
+@@ -29,6 +29,7 @@ import {
  import { Tabs, TabsContent, TabsList, TabsTrigger } from "@components/Tabs";
  import { Textarea } from "@components/Textarea";
  import PolicyDirection from "@components/ui/PolicyDirection";
@@ -141,7 +269,7 @@ diff --git a/src/modules/access-control/AccessControlModal.tsx b/src/modules/acc
  import { cn } from "@utils/helpers";
  import {
    AlertCircleIcon,
-@@ -49,10 +50,18 @@
+@@ -49,10 +50,18 @@ import { usePermissions } from "@/contexts/PermissionsProvider";
  import { useUsers } from "@/contexts/UsersProvider";
  import { ExitNode } from "@/interfaces/ExitNode";
  import { Group } from "@/interfaces/Group";
@@ -160,7 +288,7 @@ diff --git a/src/modules/access-control/AccessControlModal.tsx b/src/modules/acc
  import { SSHAccessType } from "@/modules/access-control/ssh/SSHAccessType";
  import { SSHAuthorizedGroups } from "@/modules/access-control/ssh/SSHAuthorizedGroups";
  import { useAccessControl } from "@/modules/access-control/useAccessControl";
-@@ -236,6 +245,55 @@
+@@ -236,6 +245,55 @@ export function AccessControlModalContent({
      initialDestinationResource,
    });
  
@@ -216,7 +344,7 @@ diff --git a/src/modules/access-control/AccessControlModal.tsx b/src/modules/acc
    // A duplicate carries a policy to seed the form but is saved as a new one.
    const isCreate = !policy || isDuplicate;
  
-@@ -256,7 +314,20 @@
+@@ -256,7 +314,20 @@ export function AccessControlModalContent({
    const submitDisabled = useMemo(() => {
      if (name.length == 0) return true;
      if (!canContinueToPostureChecks) return true;
@@ -238,7 +366,7 @@ diff --git a/src/modules/access-control/AccessControlModal.tsx b/src/modules/acc
  
    const handleProtocolChange = (p: Protocol) => {
      setProtocol(p);
-@@ -276,8 +347,8 @@
+@@ -276,8 +347,8 @@ export function AccessControlModalContent({
  
    const [isSaving, setIsSaving] = useState(false);
    const saveOrClose = async () => {
@@ -248,7 +376,7 @@ diff --git a/src/modules/access-control/AccessControlModal.tsx b/src/modules/acc
      setIsSaving(true);
      try {
        if (onBeforeSave && !(await onBeforeSave())) return;
-@@ -346,7 +417,8 @@
+@@ -346,7 +417,8 @@ export function AccessControlModalContent({
                    Allow only specified network protocols. To change traffic
                    direction and ports, select{" "}
                    <b className={"text-nb-gray-100 dark:text-white"}>TCP</b> or{" "}
@@ -258,7 +386,7 @@ diff --git a/src/modules/access-control/AccessControlModal.tsx b/src/modules/acc
                  </HelpText>
                </div>
                <Select
-@@ -371,6 +443,7 @@
+@@ -371,6 +443,7 @@ export function AccessControlModalContent({
                    <SelectItem value="udp">UDP</SelectItem>
                    <SelectItem value="icmp">ICMP</SelectItem>
                    <SelectItem
@@ -266,7 +394,7 @@ diff --git a/src/modules/access-control/AccessControlModal.tsx b/src/modules/acc
                      value="netbird-ssh"
                      extra={
                        <HelpTooltip
-@@ -408,32 +481,92 @@
+@@ -408,32 +481,92 @@ export function AccessControlModalContent({
                      }
                    />
                  </Label>
@@ -380,7 +508,7 @@ diff --git a/src/modules/access-control/AccessControlModal.tsx b/src/modules/acc
                  protocol={protocol}
                  destinationResource={destinationResource}
                />
-@@ -457,10 +590,12 @@
+@@ -457,10 +590,12 @@ export function AccessControlModalContent({
                    popoverWidth={500}
                    placeholder={"Select destination(s)..."}
                    showRoutes={true}
@@ -395,11 +523,10 @@ diff --git a/src/modules/access-control/AccessControlModal.tsx b/src/modules/acc
                    }
                    additionalExitNodes={additionalExitNodes}
                    resourceIds={destinationScope?.resourceIds}
-@@ -484,6 +619,22 @@
-                 />
+@@ -485,6 +620,22 @@ export function AccessControlModalContent({
                </div>
              </div>
-+
+ 
 +            {routedSource && (
 +              <Callout variant="warning">
 +                Routed subnet access is one-way to enrolled peers. Keep a
@@ -415,10 +542,11 @@ diff --git a/src/modules/access-control/AccessControlModal.tsx b/src/modules/acc
 +                )}
 +              </Callout>
 +            )}
- 
++
              {destinationHasResources &&
                !destinationOnlyResources &&
-@@ -593,11 +744,25 @@
+               direction === "bi" && (
+@@ -593,11 +744,25 @@ export function AccessControlModalContent({
              />
            </div>
          </TabsContent>
@@ -449,54 +577,151 @@ diff --git a/src/modules/access-control/AccessControlModal.tsx b/src/modules/acc
          <TabsContent value={"general"} className={"px-8 pb-6"}>
            <div className={"flex flex-col gap-6"}>
              <div>
-diff --git a/src/modules/access-control/useAccessControl.ts b/src/modules/access-control/useAccessControl.ts
---- a/src/modules/access-control/useAccessControl.ts
-+++ b/src/modules/access-control/useAccessControl.ts
-@@ -15,6 +15,7 @@
-   Protocol,
- } from "@/interfaces/Policy";
- import { PostureCheck } from "@/interfaces/PostureCheck";
-+import { isRoutedSource } from "@/modules/access-control/routedSource";
- import useGroupHelper from "@/modules/groups/useGroupHelper";
- import { usePostureCheck } from "@/modules/posture-checks/usePostureCheck";
- 
-@@ -181,7 +182,7 @@
-   const getPolicyData = () => {
-     let sources = sourceGroups;
-     let destinations = destinationGroups;
--    if (direction == "out") {
-+    if (!isRoutedSource(sourceResource) && direction == "out") {
-       const tmp = sourceGroups;
-       sources = destinations;
-       destinations = tmp;
-@@ -199,7 +200,7 @@
-       source_posture_checks: postureChecks,
-       rules: [
-         {
--          bidirectional: direction == "bi",
-+          bidirectional: !isRoutedSource(sourceResource) && direction == "bi",
-           description,
-           name,
-           sources: sourceResource ? undefined : sources,
-@@ -255,7 +256,7 @@
-       })
-       .filter((g) => g !== undefined) as string[];
- 
--    if (direction == "out") {
-+    if (!isRoutedSource(sourceResource) && direction == "out") {
-       const tmp = sources;
-       sources = destinations;
-       destinations = tmp;
-@@ -298,7 +299,7 @@
-         : undefined,
-       rules: [
-         {
--          bidirectional: direction == "bi",
-+          bidirectional: !isRoutedSource(sourceResource) && direction == "bi",
-           description,
-           name,
-           action: "accept",
+diff --git a/src/modules/access-control/routedSource.test.ts b/src/modules/access-control/routedSource.test.ts
+new file mode 100644
+index 0000000..369356e
+--- /dev/null
++++ b/src/modules/access-control/routedSource.test.ts
+@@ -0,0 +1,71 @@
++import { describe, expect, it } from "vitest";
++import type { Route } from "@/interfaces/Route";
++import {
++  isCanonicalIPv4Subnet,
++  isRoutedSource,
++  routedSourceLabel,
++  routeToRoutedSource,
++  supportsRoutedSourceServer,
++} from "./routedSource";
++
++const route: Route = {
++  id: "route-1",
++  enabled: true,
++  description: "",
++  network_id: "Office",
++  peer: "gateway",
++  network: "10.231.40.0/22",
++  masquerade: false,
++  groups: ["field"],
++};
++
++describe("routed subnet source", () => {
++  it("requires the patched server version", () => {
++    expect(supportsRoutedSourceServer("0.85.2-routed-source.2")).toBe(true);
++    expect(supportsRoutedSourceServer("0.85.2-routed-source.3")).toBe(true);
++    for (const version of [
++      "0.85.2",
++      "0.85.3",
++      "0.85.2-routed-source.4",
++      "development",
++      undefined,
++    ])
++      expect(supportsRoutedSourceServer(version)).toBe(false);
++  });
++  it("pins an explicit route reference to its CIDR", () => {
++    const resource = routeToRoutedSource(route);
++    expect(resource).toEqual({
++      type: "subnet",
++      id: "route:route-1:10.231.40.0/22",
++    });
++    expect(isRoutedSource(resource)).toBe(true);
++    expect(routedSourceLabel(resource)).toBe("10.231.40.0/22");
++    expect(isRoutedSource({ type: "peer", id: "peer-1" })).toBe(false);
++  });
++  it("rejects routes that are ineligible for source admission", () => {
++    for (const change of [
++      { enabled: false },
++      { masquerade: true },
++      { peer: undefined },
++      { peer_groups: ["group"] },
++      { domains: ["example.com"] },
++      { network: "0.0.0.0/0" },
++      { network: "10.231.41.0/22" },
++      { network: "2001:db8::/32" },
++      { network: "10.231.999.0/24" },
++    ])
++      expect(routeToRoutedSource({ ...route, ...change })).toBeUndefined();
++  });
++  it("accepts canonical IPv4 prefixes only", () => {
++    expect(isCanonicalIPv4Subnet("10.1.2.3/32")).toBe(true);
++    expect(isCanonicalIPv4Subnet("128.0.0.0/1")).toBe(true);
++    for (const value of [
++      "0.0.0.0/0",
++      "01.2.3.0/24",
++      "10.0.0.0/33",
++      "10.0.1.0/16",
++      "bad",
++    ])
++      expect(isCanonicalIPv4Subnet(value)).toBe(false);
++  });
++});
+diff --git a/src/modules/access-control/routedSource.ts b/src/modules/access-control/routedSource.ts
+new file mode 100644
+index 0000000..bef5878
+--- /dev/null
++++ b/src/modules/access-control/routedSource.ts
+@@ -0,0 +1,60 @@
++import type { PolicyRuleResource } from "@/interfaces/Policy";
++import type { Route } from "@/interfaces/Route";
++
++const marker = "route:";
++
++// The downstream server builds advertise these exact versions through the existing
++// authenticated instance/version API. A stock server must never receive this
++// downstream resource representation through the dashboard.
++export function supportsRoutedSourceServer(version?: string): boolean {
++  return (
++    version === "0.85.2-routed-source.2" || version === "0.85.2-routed-source.3"
++  );
++}
++
++export function isRoutedSource(resource?: PolicyRuleResource): boolean {
++  return resource?.id.startsWith(marker) ?? false;
++}
++
++export function routedSourceLabel(resource?: PolicyRuleResource): string {
++  return resource?.id.split(":")[2] || "Invalid routed subnet";
++}
++
++/** Matches the server's canonical, non-default IPv4 prefix requirement. */
++export function isCanonicalIPv4Subnet(network: string): boolean {
++  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(
++    network,
++  );
++  if (!match) return false;
++  const octets = match.slice(1, 5).map(Number);
++  const bits = Number(match[5]);
++  if (
++    octets.some(
++      (octet, index) => octet > 255 || String(octet) !== match[index + 1],
++    ) ||
++    bits < 1 ||
++    bits > 32 ||
++    String(bits) !== match[5]
++  )
++    return false;
++  const addr = octets.reduce((value, octet) => value * 256 + octet, 0);
++  return addr % 2 ** (32 - bits) === 0;
++}
++
++export function routeToRoutedSource(
++  route: Route,
++): PolicyRuleResource | undefined {
++  if (
++    !route.id ||
++    route.id.includes(":") ||
++    !route.enabled ||
++    route.masquerade ||
++    !route.peer ||
++    route.peer_groups?.length ||
++    route.domains?.length ||
++    !route.network ||
++    !isCanonicalIPv4Subnet(route.network)
++  )
++    return undefined;
++  return { type: "subnet", id: `route:${route.id}:${route.network}` };
++}
 diff --git a/src/modules/access-control/table/AccessControlResourceCell.tsx b/src/modules/access-control/table/AccessControlResourceCell.tsx
+index 7b8ffab..03dde50 100644
 --- a/src/modules/access-control/table/AccessControlResourceCell.tsx
 +++ b/src/modules/access-control/table/AccessControlResourceCell.tsx
 @@ -1,3 +1,4 @@
@@ -504,7 +729,7 @@ diff --git a/src/modules/access-control/table/AccessControlResourceCell.tsx b/sr
  import ResourceBadge from "@components/ui/ResourceBadge";
  import useFetchApi from "@utils/api";
  import * as React from "react";
-@@ -6,6 +7,10 @@
+@@ -6,6 +7,10 @@ import { ExitNode } from "@/interfaces/ExitNode";
  import { NetworkResource } from "@/interfaces/Network";
  import { Peer } from "@/interfaces/Peer";
  import { PolicyRuleResource } from "@/interfaces/Policy";
@@ -515,7 +740,7 @@ diff --git a/src/modules/access-control/table/AccessControlResourceCell.tsx b/sr
  import { useExitNodePermissions } from "@/modules/exit-nodes/useExitNodePermissions";
  
  type Props = {
-@@ -13,6 +18,10 @@
+@@ -13,6 +18,10 @@ type Props = {
  };
  
  export const AccessControlResourceCell = ({ resource }: Props) => {
@@ -526,160 +751,167 @@ diff --git a/src/modules/access-control/table/AccessControlResourceCell.tsx b/sr
    if (resource?.type === "exit_node")
      return <AccessControlExitNodeCell resource={resource} />;
    return <AccessControlNetworkResourceCell resource={resource} />;
-diff --git a/src/components/ui/PolicyDirection.tsx b/src/components/ui/PolicyDirection.tsx
---- a/src/components/ui/PolicyDirection.tsx
-+++ b/src/components/ui/PolicyDirection.tsx
-@@ -6,6 +6,7 @@
+diff --git a/src/modules/access-control/useAccessControl.ts b/src/modules/access-control/useAccessControl.ts
+index f8c13f9..e24f387 100644
+--- a/src/modules/access-control/useAccessControl.ts
++++ b/src/modules/access-control/useAccessControl.ts
+@@ -15,6 +15,7 @@ import {
+   Protocol,
+ } from "@/interfaces/Policy";
+ import { PostureCheck } from "@/interfaces/PostureCheck";
++import { isRoutedSource } from "@/modules/access-control/routedSource";
+ import useGroupHelper from "@/modules/groups/useGroupHelper";
+ import { usePostureCheck } from "@/modules/posture-checks/usePostureCheck";
+ 
+@@ -181,7 +182,7 @@ export const useAccessControl = ({
+   const getPolicyData = () => {
+     let sources = sourceGroups;
+     let destinations = destinationGroups;
+-    if (direction == "out") {
++    if (!isRoutedSource(sourceResource) && direction == "out") {
+       const tmp = sourceGroups;
+       sources = destinations;
+       destinations = tmp;
+@@ -199,7 +200,7 @@ export const useAccessControl = ({
+       source_posture_checks: postureChecks,
+       rules: [
+         {
+-          bidirectional: direction == "bi",
++          bidirectional: !isRoutedSource(sourceResource) && direction == "bi",
+           description,
+           name,
+           sources: sourceResource ? undefined : sources,
+@@ -255,7 +256,7 @@ export const useAccessControl = ({
+       })
+       .filter((g) => g !== undefined) as string[];
+ 
+-    if (direction == "out") {
++    if (!isRoutedSource(sourceResource) && direction == "out") {
+       const tmp = sources;
+       sources = destinations;
+       destinations = tmp;
+@@ -298,7 +299,7 @@ export const useAccessControl = ({
+         : undefined,
+       rules: [
+         {
+-          bidirectional: direction == "bi",
++          bidirectional: !isRoutedSource(sourceResource) && direction == "bi",
+           description,
+           name,
+           action: "accept",
+diff --git a/src/modules/settings/NetworkSettingsTab.tsx b/src/modules/settings/NetworkSettingsTab.tsx
+index 9e6a0e1..0cb5957 100644
+--- a/src/modules/settings/NetworkSettingsTab.tsx
++++ b/src/modules/settings/NetworkSettingsTab.tsx
+@@ -6,6 +6,13 @@ import { Input } from "@components/Input";
+ import { Label } from "@components/Label";
+ import { notify } from "@components/Notification";
+ import { PeerGroupSelector } from "@components/PeerGroupSelector";
++import {
++  Select,
++  SelectContent,
++  SelectItem,
++  SelectTrigger,
++  SelectValue,
++} from "@components/Select";
+ import { SkeletonSettings } from "@components/skeletons/SkeletonSettings";
+ import { useHasChanges } from "@hooks/useHasChanges";
+ import * as Tabs from "@radix-ui/react-tabs";
+@@ -19,7 +26,7 @@ import { useSWRConfig } from "swr";
+ import { TrafficEventSetting } from "@/cloud/traffic-events/TrafficEventSetting";
+ import { useGroups } from "@/contexts/GroupsProvider";
+ import { usePermissions } from "@/contexts/PermissionsProvider";
+-import { Account } from "@/interfaces/Account";
++import { Account, PeerIPAllocationMode } from "@/interfaces/Account";
+ import useGroupHelper from "@/modules/groups/useGroupHelper";
  
  type Props = {
-   disabled?: boolean;
-+  forceOneWay?: boolean;
-   value: Direction;
-   onChange: (value: Direction) => void;
-   className?: string;
-@@ -17,6 +18,7 @@
+@@ -51,6 +58,11 @@ function NetworkSettingsTabContent({ account }: Readonly<Props>) {
+   const [networkRange, setNetworkRange] = useState(
+     account.settings.network_range || "",
+   );
++  const allocationSupported =
++    account.settings.peer_ip_allocation_mode !== undefined;
++  const [allocationMode, setAllocationMode] = useState<PeerIPAllocationMode>(
++    account.settings.peer_ip_allocation_mode ?? "sequential",
++  );
+   const [networkRangeV6, setNetworkRangeV6] = useState(
+     account.settings.network_range_v6 || "",
+   );
+@@ -90,6 +102,7 @@ function NetworkSettingsTabContent({ account }: Readonly<Props>) {
+     networkRange,
+     networkRangeV6,
+     ipv6GroupNames,
++    allocationMode,
+   ]);
  
- export default function PolicyDirection({
-   disabled = false,
-+  forceOneWay = false,
-   value,
-   onChange,
-   className,
-@@ -24,7 +26,7 @@
-   protocol,
- }: Readonly<Props>) {
-   const toggleDirection = () => {
--    if (protocol === "netbird-ssh") return;
-+    if (disabled || forceOneWay || protocol === "netbird-ssh") return;
-     if (value == "bi") {
-       onChange("in");
-     } else {
-@@ -33,13 +35,13 @@
-   };
- 
-   useEffect(() => {
--    if (protocol === "netbird-ssh") {
-+    if (forceOneWay || protocol === "netbird-ssh") {
-       onChange("in");
-       return;
+   const saveChanges = async () => {
+@@ -107,6 +120,15 @@ function NetworkSettingsTabContent({ account }: Readonly<Props>) {
+       updatedSettings.dns_domain = customDNSDomain;
      }
-     if (disabled) onChange("bi");
-     // eslint-disable-next-line react-hooks/exhaustive-deps
--  }, [disabled, protocol]);
-+  }, [disabled, forceOneWay, protocol]);
  
-   const isNetworkResource =
-     !!destinationResource && destinationResource?.type !== "peer";
-@@ -74,11 +76,13 @@
-     <button
-       className={cn(
-         "flex flex-col gap-2 mt-[23px] cursor-pointer select-none",
--        (disabled || protocol === "netbird-ssh") &&
-+        (disabled || forceOneWay || protocol === "netbird-ssh") &&
-           "opacity-50 pointer-events-none",
-         "hover:opacity-80 transition-all",
-         className,
-       )}
-+      type="button"
-+      disabled={disabled || forceOneWay || protocol === "netbird-ssh"}
-       onClick={toggleDirection}
-       data-testid={"policy-direction"}
-     >
-diff --git a/src/app/(dashboard)/access-control/AccessControl.stories.tsx b/src/app/(dashboard)/access-control/AccessControl.stories.tsx
---- a/src/app/(dashboard)/access-control/AccessControl.stories.tsx
-+++ b/src/app/(dashboard)/access-control/AccessControl.stories.tsx
-@@ -191,3 +191,34 @@
-     await findText("Name of the Rule");
-   },
- };
++    if (
++      allocationSupported &&
++      allocationMode !== account.settings.peer_ip_allocation_mode
++    ) {
++      updatedSettings.peer_ip_allocation_mode = allocationMode;
++    } else {
++      delete updatedSettings.peer_ip_allocation_mode;
++    }
 +
-+// An explicit subnet source must stay visible and force a one-way policy.
-+export const RoutedSubnetSource: Story = {
-+  parameters: {
-+    api: {
-+      "GET /instance/version": {
-+        management_current_version: "0.85.2-routed-source.2",
-+      },
-+      "GET /routes": [
-+        {
-+          id: "route-office-management",
-+          network_id: "Office management",
-+          network: "10.231.40.0/22",
-+          enabled: true,
-+          masquerade: false,
-+          peer: "router-1",
-+          groups: [],
-+        },
-+      ],
-+    },
-+  },
-+  play: async () => {
-+    await ready();
-+    await clickSelector("[data-testid='open-add-policy']");
-+    await findText("Create New Access Control Policy");
-+    await clickSelector("[data-testid='routed-source-select']");
-+    await waitForPopup("listbox");
-+    await clickText("Office management – 10.231.40.0/22");
-+    await findText("Use peer or group instead");
-+  },
-+};
-diff --git a/e2e/tests/routed-subnet-source.spec.ts b/e2e/tests/routed-subnet-source.spec.ts
-new file mode 100644
---- /dev/null
-+++ b/e2e/tests/routed-subnet-source.spec.ts
-@@ -0,0 +1,55 @@
-+import { navigateTo } from "../helpers/auth";
-+import { expect, test } from "../helpers/fixtures";
+     // Only send network ranges when the user actually changed them, to avoid
+     // triggering a reallocation when the server hasn't stored an explicit override.
+     if (networkRange !== (account.settings.network_range || "")) {
+@@ -136,6 +158,7 @@ function NetworkSettingsTabContent({ account }: Readonly<Props>) {
+             networkRange,
+             networkRangeV6,
+             ipv6GroupNames,
++            allocationMode,
+           ]);
+         }),
+       loadingMessage: "Updating network settings...",
+@@ -265,6 +288,44 @@ function NetworkSettingsTabContent({ account }: Readonly<Props>) {
+             </div>
+           </div>
+ 
++          {allocationSupported && (
++            <div className="flex flex-col gap-1 sm:flex-row w-full sm:gap-4 items-center">
++              <div className="min-w-[330px]">
++                <Label htmlFor="peer-ip-allocation-mode">
++                  Peer IPv4 Allocation
++                </Label>
++                <HelpText>
++                  Sequential assigns the lowest available IPv4 address to each
++                  new peer, including addresses freed by deleted peers. Existing
++                  peer addresses are not changed.
++                </HelpText>
++              </div>
++              <div className="w-full">
++                <Select
++                  value={allocationMode}
++                  onValueChange={(value) => {
++                    if (value === "random" || value === "sequential") {
++                      setAllocationMode(value);
++                    }
++                  }}
++                  disabled={!permission.settings.update}
++                >
++                  <SelectTrigger
++                    id="peer-ip-allocation-mode"
++                    className="w-full"
++                    data-testid="peer-ip-allocation-mode"
++                  >
++                    <SelectValue />
++                  </SelectTrigger>
++                  <SelectContent>
++                    <SelectItem value="sequential">Sequential</SelectItem>
++                    <SelectItem value="random">Random</SelectItem>
++                  </SelectContent>
++                </Select>
++              </div>
++            </div>
++          )}
 +
-+test("Routed subnet source locks the access direction @access-control", async ({
-+  dashboardAsOwner: page,
-+}) => {
-+  // Test the UI contract without installing a live agent on the test runner.
-+  // The actual server validation and map round-trip have separate Go tests.
-+  await page.route("**/api/instance/version", async (route) => {
-+    await route.fulfill({
-+      json: { management_current_version: "0.85.2-routed-source.2" },
-+    });
-+  });
-+  await page.route("**/api/routes", async (route) => {
-+    if (route.request().method() !== "GET") return route.continue();
-+    await route.fulfill({
-+      json: [
-+        {
-+          id: "route-office",
-+          network_id: "Office management",
-+          network: "10.231.40.0/22",
-+          enabled: true,
-+          masquerade: false,
-+          peer: "gateway",
-+          groups: [],
-+        },
-+        {
-+          id: "route-ineligible",
-+          network_id: "Masqueraded route",
-+          network: "10.232.0.0/24",
-+          enabled: true,
-+          masquerade: true,
-+          peer: "gateway",
-+          groups: [],
-+        },
-+      ],
-+    });
-+  });
-+  await navigateTo(page, "/access-control");
-+  await page.getByTestId("open-add-policy").click();
-+  await page.getByTestId("routed-source-select").click();
-+  await expect(
-+    page.getByRole("option", { name: "Office management – 10.231.40.0/22" }),
-+  ).toBeVisible();
-+  await expect(
-+    page.getByRole("option", { name: /Masqueraded route/ }),
-+  ).toHaveCount(0);
-+  await page
-+    .getByRole("option", { name: "Office management – 10.231.40.0/22" })
-+    .click();
-+  await expect(page.getByTestId("policy-direction")).toBeDisabled();
-+  await expect(page.getByTestId("source-group-selector")).toHaveCount(0);
-+  await page.getByRole("button", { name: "Use peer or group instead" }).click();
-+  await expect(page.getByTestId("source-group-selector")).toBeVisible();
-+});
+           <div>
+             <div
+               className={
