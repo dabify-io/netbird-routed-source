@@ -1,5 +1,1116 @@
+diff --git a/client/internal/acl/grouping_test.go b/client/internal/acl/grouping_test.go
+index d6cf29b..b7102ce 100644
+--- a/client/internal/acl/grouping_test.go
++++ b/client/internal/acl/grouping_test.go
+@@ -316,3 +316,21 @@ func TestApplyFilteringRetainsRulesOnDeleteFailure(t *testing.T) {
+ 	acl.ApplyFiltering(netmap2, false)
+ 	require.Equal(t, 0, len(acl.peerRulesPairs), "retry should succeed")
+ }
++
++// TestExtractRuleSourcesPreservesSubnet checks that a routed CIDR reaches the
++// firewall intact, rather than being silently narrowed to the network address.
++func TestExtractRuleSourcesPreservesSubnet(t *testing.T) {
++	want := netip.MustParsePrefix("10.231.40.0/22")
++	raw, err := netiputil.EncodePrefix(want)
++	require.NoError(t, err)
++	sources, err := extractRuleSources(&mgmProto.FirewallRule{SourcePrefixes: [][]byte{raw}})
++	require.NoError(t, err)
++	require.Equal(t, []netip.Prefix{want}, sources)
++	require.True(t, sources[0].Contains(netip.MustParseAddr("10.231.41.11")))
++	require.False(t, sources[0].Contains(netip.MustParseAddr("10.231.44.47")))
++	_, err = extractRuleSources(&mgmProto.FirewallRule{SourcePrefixes: [][]byte{{10, 231, 40, 0, 33}}})
++	require.Error(t, err)
++	sources, err = extractRuleSources(&mgmProto.FirewallRule{PeerIP: "100.64.12.1"})
++	require.NoError(t, err)
++	require.Equal(t, []netip.Prefix{netip.MustParsePrefix("100.64.12.1/32")}, sources)
++}
+diff --git a/client/internal/acl/manager.go b/client/internal/acl/manager.go
+index 8655fba..f13e845 100644
+--- a/client/internal/acl/manager.go
++++ b/client/internal/acl/manager.go
+@@ -575,11 +575,11 @@ func extractRuleSources(r *mgmProto.FirewallRule) ([]netip.Prefix, error) {
+ 	if len(r.SourcePrefixes) > 0 {
+ 		out := make([]netip.Prefix, 0, len(r.SourcePrefixes))
+ 		for _, raw := range r.SourcePrefixes {
+-			addr, err := netiputil.DecodeAddr(raw)
++			prefix, err := netiputil.DecodePrefix(raw)
+ 			if err != nil {
+ 				return nil, fmt.Errorf("decode source prefix: %w", err)
+ 			}
+-			out = append(out, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
++			out = append(out, prefix.Masked())
+ 		}
+ 		return out, nil
+ 	}
+diff --git a/management/internals/shared/grpc/components_encoder.go b/management/internals/shared/grpc/components_encoder.go
+index 7096b67..266df50 100644
+--- a/management/internals/shared/grpc/components_encoder.go
++++ b/management/internals/shared/grpc/components_encoder.go
+@@ -247,6 +247,12 @@ func (e *componentEncoder) encodePolicies(policies []*nmdata.Policy) []*proto.Po
+ 			if r == nil || !r.Enabled {
+ 				continue
+ 			}
++			if nmdata.IsRoutedSource(r.SourceResource) {
++				target := e.components.Peers[e.components.PeerID]
++				if target == nil || !target.HasCapability(nmdata.RoutedSourceCapability) || !nmdata.ValidRoutedSourceRule(r, pol.SourcePostureChecks) || e.routeSourceToProto(r.SourceResource) == nil {
++					continue
++				}
++			}
+ 			out = append(out, e.encodePolicyRule(pol, r))
+ 		}
+ 	}
+@@ -378,6 +384,9 @@ func (e *componentEncoder) groupPublicXid(groupID string) (string, bool) {
+ // today (Calculate's resource-typed rule path consults SourceResource only
+ // for "peer" — other types fall through to group-based lookup).
+ func (e *componentEncoder) resourceToProto(r nmdata.Resource) *proto.ResourceCompact {
++	if nmdata.IsRoutedSource(r) {
++		return e.routeSourceToProto(r)
++	}
+ 	if !types.ResourceType(r.Type).Valid() || r.ID == "" {
+ 		return nil
+ 	}
+@@ -403,6 +412,21 @@ func (e *componentEncoder) resourceToProto(r nmdata.Resource) *proto.ResourceCom
+ 	return out
+ }
+ 
++// routeSourceToProto translates the route ID to the same public ID used by RouteRaw.
++func (e *componentEncoder) routeSourceToProto(resource nmdata.Resource) *proto.ResourceCompact {
++	id, prefix, ok := nmdata.ParseRoutedSource(resource)
++	if !ok {
++		return nil
++	}
++	for _, route := range e.components.Routes {
++		if route != nil && route.ID == id && route.PublicID != "" && nmdata.EligibleRoutedSource(route, prefix) {
++			ref := nmdata.RoutedSourceResource(route.PublicID, prefix)
++			return &proto.ResourceCompact{Type: ref.Type, Id: ref.ID}
++		}
++	}
++	return nil
++}
++
+ // postureCheckSeqs translates a slice of posture-check xids to their
+ // public xids. Unresolvable xids are silently dropped — matches how group/peer
+ // references handle the same case.
+diff --git a/management/server/account.go b/management/server/account.go
+index 3e99767..6c6253f 100644
+--- a/management/server/account.go
++++ b/management/server/account.go
+@@ -384,6 +384,14 @@ func (am *DefaultAccountManager) UpdateAccountSettings(ctx context.Context, acco
+ 			return err
+ 		}
+ 
++		// Older API clients omit the new setting and must not reset it.
++		if newSettings.PeerIPAllocationMode == "" {
++			newSettings.PeerIPAllocationMode = oldSettings.PeerIPAllocationMode.Effective()
++		}
++		if !newSettings.PeerIPAllocationMode.Valid() {
++			return status.Errorf(status.InvalidArgument, "invalid peer_ip_allocation_mode %q", newSettings.PeerIPAllocationMode)
++		}
++
+ 		if oldSettings.PQMLKEMMode == "" {
+ 			oldSettings.PQMLKEMMode = types.PQMLKEMModeOff
+ 		}
+@@ -2925,6 +2933,9 @@ func (am *DefaultAccountManager) reloadServicesTargetingPeer(ctx context.Context
+ func (am *DefaultAccountManager) updatePeerIPInTransaction(ctx context.Context, accountID, userID, peerID string, newIP netip.Addr) (bool, error) {
+ 	var updateNetworkMap bool
+ 	err := am.Store.ExecuteInTransaction(ctx, func(transaction store.Store) error {
++		if _, err := transaction.GetAccountSettings(ctx, store.LockingStrengthUpdate, accountID); err != nil {
++			return fmt.Errorf("lock account settings: %w", err)
++		}
+ 		account, err := transaction.GetAccount(ctx, accountID)
+ 		if err != nil {
+ 			return fmt.Errorf("get account: %w", err)
+diff --git a/management/server/account_test.go b/management/server/account_test.go
+index 48a7717..b7ac808 100644
+--- a/management/server/account_test.go
++++ b/management/server/account_test.go
+@@ -5636,3 +5636,33 @@ func TestDefaultAccountManager_SyncUserJWTGroups_BumpsNetworkSerialWithoutPropag
+ 	require.NoError(t, err)
+ 	assert.Greater(t, networkSerial(t, manager, accountID), before)
+ }
++
++func TestDefaultAccountManager_UpdateAccountSettings_PeerIPAllocationMode(t *testing.T) {
++	manager, _ := createManagerWithNetworkMapStore(t)
++	ctx := context.Background()
++	accountID, err := manager.GetAccountIDByUserID(ctx, auth.UserAuth{UserId: userID})
++	require.NoError(t, err)
++	update := func(mode types.PeerIPAllocationMode) error {
++		settings, err := manager.Store.GetAccountSettings(ctx, store.LockingStrengthNone, accountID)
++		if err != nil {
++			return err
++		}
++		settings.PeerIPAllocationMode = mode
++		_, err = manager.UpdateAccountSettings(ctx, accountID, userID, settings)
++		return err
++	}
++	stored := func() types.PeerIPAllocationMode {
++		account, err := manager.Store.GetAccount(ctx, accountID)
++		require.NoError(t, err)
++		return account.Settings.PeerIPAllocationMode.Effective()
++	}
++	assert.Equal(t, types.PeerIPAllocationSequential, stored(), "default allocation")
++	require.NoError(t, update(types.PeerIPAllocationRandom))
++	assert.Equal(t, types.PeerIPAllocationRandom, stored(), "persisted random selection")
++	require.NoError(t, update(""))
++	assert.Equal(t, types.PeerIPAllocationRandom, stored(), "older API clients must not reset a setting")
++	require.Error(t, update("unknown"))
++	assert.Equal(t, types.PeerIPAllocationRandom, stored(), "invalid mode must not be saved")
++	require.NoError(t, update(types.PeerIPAllocationSequential))
++	assert.Equal(t, types.PeerIPAllocationSequential, stored(), "persisted sequential selection")
++}
+diff --git a/management/server/http/handlers/accounts/accounts_handler.go b/management/server/http/handlers/accounts/accounts_handler.go
+index 8671efb..756ac5d 100644
+--- a/management/server/http/handlers/accounts/accounts_handler.go
++++ b/management/server/http/handlers/accounts/accounts_handler.go
+@@ -295,6 +295,12 @@ func (h *handler) updateAccountRequestSettings(req api.PutApiAccountsAccountIdJS
+ 		}
+ 		returnSettings.PQMLKEMMode = types.PQMLKEMMode(*req.Settings.PqMlkemMode)
+ 	}
++	if req.Settings.PeerIpAllocationMode != nil {
++		if !req.Settings.PeerIpAllocationMode.Valid() {
++			return nil, status.Errorf(status.InvalidArgument, "invalid peer_ip_allocation_mode %q", *req.Settings.PeerIpAllocationMode)
++		}
++		returnSettings.PeerIPAllocationMode = types.PeerIPAllocationMode(*req.Settings.PeerIpAllocationMode)
++	}
+ 	if req.Settings.PeerHostnameCollisionRejected != nil {
+ 		returnSettings.PeerHostnameCollisionRejected = *req.Settings.PeerHostnameCollisionRejected
+ 	}
+@@ -425,7 +431,9 @@ func toAccountResponse(accountID string, settings *types.Settings, meta *types.A
+ 		jwtAllowGroups = []string{}
+ 	}
+ 
++	allocationMode := api.AccountSettingsPeerIpAllocationMode(settings.PeerIPAllocationMode.Effective())
+ 	apiSettings := api.AccountSettings{
++		PeerIpAllocationMode:            &allocationMode,
+ 		PeerLoginExpiration:             int(settings.PeerLoginExpiration.Seconds()),
+ 		PeerLoginExpirationEnabled:      settings.PeerLoginExpirationEnabled,
+ 		PeerInactivityExpiration:        int(settings.PeerInactivityExpiration.Seconds()),
+diff --git a/management/server/http/handlers/accounts/accounts_handler_test.go b/management/server/http/handlers/accounts/accounts_handler_test.go
+index 9385143..e84ccaa 100644
+--- a/management/server/http/handlers/accounts/accounts_handler_test.go
++++ b/management/server/http/handlers/accounts/accounts_handler_test.go
+@@ -86,6 +86,7 @@ func TestAccounts_AccountsHandler(t *testing.T) {
+ 	sr := func(v string) *string { return &v }
+ 	pqm := func(v api.AccountSettingsPqMlkemMode) *api.AccountSettingsPqMlkemMode { return &v }
+ 	br := func(v bool) *bool { return &v }
++	allocationMode := api.AccountSettingsPeerIpAllocationModeSequential
+ 
+ 	handler := initAccountsTestData(t, &types.Account{
+ 		Id:      accountID,
+@@ -133,6 +134,7 @@ func TestAccounts_AccountsHandler(t *testing.T) {
+ 				AutoUpdateVersion:               sr(""),
+ 				MetricsPushEnabled:              br(false),
+ 				PeerHostnameCollisionRejected:   br(false),
++				PeerIpAllocationMode:            &allocationMode,
+ 				AgentNetworkOnly:                br(false),
+ 				EmbeddedIdpEnabled:              br(false),
+ 				LocalAuthDisabled:               br(false),
+@@ -164,6 +166,7 @@ func TestAccounts_AccountsHandler(t *testing.T) {
+ 				AutoUpdateVersion:               sr(""),
+ 				MetricsPushEnabled:              br(false),
+ 				PeerHostnameCollisionRejected:   br(false),
++				PeerIpAllocationMode:            &allocationMode,
+ 				AgentNetworkOnly:                br(false),
+ 				EmbeddedIdpEnabled:              br(false),
+ 				LocalAuthDisabled:               br(false),
+@@ -195,6 +198,7 @@ func TestAccounts_AccountsHandler(t *testing.T) {
+ 				AutoUpdateVersion:               sr("latest"),
+ 				MetricsPushEnabled:              br(false),
+ 				PeerHostnameCollisionRejected:   br(false),
++				PeerIpAllocationMode:            &allocationMode,
+ 				AgentNetworkOnly:                br(false),
+ 				EmbeddedIdpEnabled:              br(false),
+ 				LocalAuthDisabled:               br(false),
+@@ -226,6 +230,7 @@ func TestAccounts_AccountsHandler(t *testing.T) {
+ 				AutoUpdateVersion:               sr(""),
+ 				MetricsPushEnabled:              br(false),
+ 				PeerHostnameCollisionRejected:   br(false),
++				PeerIpAllocationMode:            &allocationMode,
+ 				AgentNetworkOnly:                br(false),
+ 				EmbeddedIdpEnabled:              br(false),
+ 				LocalAuthDisabled:               br(false),
+@@ -257,6 +262,7 @@ func TestAccounts_AccountsHandler(t *testing.T) {
+ 				AutoUpdateVersion:               sr(""),
+ 				MetricsPushEnabled:              br(false),
+ 				PeerHostnameCollisionRejected:   br(false),
++				PeerIpAllocationMode:            &allocationMode,
+ 				AgentNetworkOnly:                br(false),
+ 				EmbeddedIdpEnabled:              br(false),
+ 				LocalAuthDisabled:               br(false),
+@@ -288,6 +294,7 @@ func TestAccounts_AccountsHandler(t *testing.T) {
+ 				AutoUpdateVersion:               sr(""),
+ 				MetricsPushEnabled:              br(false),
+ 				PeerHostnameCollisionRejected:   br(false),
++				PeerIpAllocationMode:            &allocationMode,
+ 				AgentNetworkOnly:                br(false),
+ 				EmbeddedIdpEnabled:              br(false),
+ 				LocalAuthDisabled:               br(false),
+@@ -319,6 +326,7 @@ func TestAccounts_AccountsHandler(t *testing.T) {
+ 				AutoUpdateVersion:               sr(""),
+ 				MetricsPushEnabled:              br(false),
+ 				PeerHostnameCollisionRejected:   br(false),
++				PeerIpAllocationMode:            &allocationMode,
+ 				AgentNetworkOnly:                br(true),
+ 				DashboardFeatures: &api.AccountDashboardFeatures{
+ 					AgentNetwork: br(true),
+@@ -362,6 +370,7 @@ func TestAccounts_AccountsHandler(t *testing.T) {
+ 				AutoUpdateVersion:               sr(""),
+ 				MetricsPushEnabled:              br(false),
+ 				PeerHostnameCollisionRejected:   br(false),
++				PeerIpAllocationMode:            &allocationMode,
+ 				AgentNetworkOnly:                br(false),
+ 				DashboardFeatures: &api.AccountDashboardFeatures{
+ 					AgentNetwork: br(true),
+@@ -396,6 +405,7 @@ func TestAccounts_AccountsHandler(t *testing.T) {
+ 				AutoUpdateVersion:               sr(""),
+ 				MetricsPushEnabled:              br(false),
+ 				PeerHostnameCollisionRejected:   br(false),
++				PeerIpAllocationMode:            &allocationMode,
+ 				AgentNetworkOnly:                br(false),
+ 				EmbeddedIdpEnabled:              br(false),
+ 				LocalAuthDisabled:               br(false),
+@@ -435,6 +445,7 @@ func TestAccounts_AccountsHandler(t *testing.T) {
+ 				AutoUpdateVersion:               sr(""),
+ 				MetricsPushEnabled:              br(false),
+ 				PeerHostnameCollisionRejected:   br(false),
++				PeerIpAllocationMode:            &allocationMode,
+ 				AgentNetworkOnly:                br(false),
+ 				EmbeddedIdpEnabled:              br(false),
+ 				LocalAuthDisabled:               br(false),
+@@ -630,3 +641,20 @@ func TestCalculateMaxHosts(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestAccounts_PeerIPAllocationMode(t *testing.T) {
++	h := &handler{}
++	for _, mode := range []api.AccountSettingsPeerIpAllocationMode{
++		api.AccountSettingsPeerIpAllocationModeSequential, api.AccountSettingsPeerIpAllocationModeRandom,
++	} {
++		req := api.PutApiAccountsAccountIdJSONRequestBody{Settings: api.AccountSettings{PeerIpAllocationMode: &mode}}
++		settings, err := h.updateAccountRequestSettings(req)
++		require.NoError(t, err)
++		assert.Equal(t, types.PeerIPAllocationMode(mode), settings.PeerIPAllocationMode, "valid mode should be forwarded")
++	}
++	invalid := api.AccountSettingsPeerIpAllocationMode("invalid")
++	_, err := h.updateAccountRequestSettings(api.PutApiAccountsAccountIdJSONRequestBody{
++		Settings: api.AccountSettings{PeerIpAllocationMode: &invalid},
++	})
++	require.Error(t, err)
++}
+diff --git a/management/server/peer.go b/management/server/peer.go
+index 6949baf..ae6b557 100644
+--- a/management/server/peer.go
++++ b/management/server/peer.go
+@@ -769,12 +769,28 @@ func (am *DefaultAccountManager) handleSetupKeyAddedPeer(ctx context.Context, en
+ 	return nil
+ }
+ 
++// allocateEnrollmentPeerIP must use the transaction holding the account settings lock.
++func allocateEnrollmentPeerIP(ctx context.Context, transaction store.Store, accountID string, prefix netip.Prefix, mode types.PeerIPAllocationMode) (netip.Addr, error) {
++	switch mode.Effective() {
++	case types.PeerIPAllocationRandom:
++		return types.AllocateRandomPeerIP(prefix)
++	case types.PeerIPAllocationSequential:
++		taken, err := transaction.GetTakenIPs(ctx, store.LockingStrengthNone, accountID)
++		if err != nil {
++			return netip.Addr{}, fmt.Errorf("get assigned peer IPs: %w", err)
++		}
++		return types.AllocateSequentialPeerIP(prefix, taken)
++	default:
++		return netip.Addr{}, status.Errorf(status.InvalidArgument, "invalid peer_ip_allocation_mode %q", mode)
++	}
++}
++
+ // AddPeer adds a new peer to the Store.
+ // Each Account has a list of pre-authorized SetupKey and if no Account has a given key err with a code status.PermissionDenied
+ // will be returned, meaning the setup key is invalid or not found.
+ // If a User ID is provided, it means that we passed the authentication using JWT, then we look for account by User ID and register the peer
+ // to it. We also add the User ID to the peer metadata to identify registrant. If no userID provided, then fail with status.PermissionDenied
+-// Each new Peer will be assigned a new next net.IP from the Account.Network and Account.Network.LastIP will be updated (IP's are not reused).
++// Each new peer receives an available IPv4 address according to the account's allocation mode.
+ // The peer property is just a placeholder for the Peer properties to pass further
+ func (am *DefaultAccountManager) AddPeer(ctx context.Context, accountID, setupKey, userID string, peer *nbpeer.Peer, temporary bool) (*nbpeer.Peer, *types.Network, []*nmdata.PostureChecks, bool, error) {
+ 	if setupKey == "" && userID == "" && !peer.ProxyMeta.Embedded {
+@@ -864,11 +880,6 @@ func (am *DefaultAccountManager) AddPeer(ctx context.Context, accountID, setupKe
+ 
+ 	newPeer = am.integratedPeerValidator.PreparePeer(ctx, accountID, newPeer, peerAddConfig.GroupsToAdd, settings.Extra, temporary)
+ 
+-	network, err := am.Store.GetAccountNetwork(ctx, store.LockingStrengthNone, accountID)
+-	if err != nil {
+-		return nil, nil, nil, false, fmt.Errorf("failed getting network: %w", err)
+-	}
+-
+ 	hostLabel, err := nbdns.GetParsedDomainLabel(peer.Meta.Hostname)
+ 	if err != nil {
+ 		return nil, nil, nil, false, status.Errorf(status.InvalidArgument, "invalid peer hostname: %v", err)
+@@ -879,52 +890,76 @@ func (am *DefaultAccountManager) AddPeer(ctx context.Context, accountID, setupKe
+ 	var insertErr error
+ 	maxAttempts := 10
+ 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+-		netPrefix, err := netip.ParsePrefix(network.Net.String())
+-		if err != nil {
+-			return nil, nil, nil, false, fmt.Errorf("parse network prefix: %w", err)
+-		}
+-		freeIP, err := types.AllocateRandomPeerIP(netPrefix)
+-		if err != nil {
+-			return nil, nil, nil, false, fmt.Errorf("failed to get free IP: %w", err)
+-		}
+-
+-		freeLabel := hostLabel
+-		if !rejectLabelCollision && (ephemeral || labelTaken) {
+-			freeLabel, err = getPeerIPDNSLabel(freeIP, peer.Meta.Hostname)
++		var freeIP netip.Addr
++		var freeLabel string
++		insertErr = am.Store.ExecuteInTransaction(ctx, func(transaction store.Store) error {
++			// Serialize allocation with other registrations and network range updates.
++			settings, err := transaction.GetAccountSettings(ctx, store.LockingStrengthUpdate, accountID)
+ 			if err != nil {
+-				return nil, nil, nil, false, fmt.Errorf("failed to get free DNS label: %w", err)
++				return fmt.Errorf("lock account settings: %w", err)
+ 			}
+-		}
+-		newPeer.DNSLabel = freeLabel
+-		newPeer.IP = freeIP
+-
+-		if len(settings.IPv6EnabledGroups) > 0 && network.NetV6.IP != nil {
+-			// Embedded proxy peers are not group members but participate in any
+-			// IPv6-enabled overlay so reverse-proxy traffic reaches v6-only peers.
+-			allocate := peer.ProxyMeta.Embedded
+-			if !allocate {
+-				var allGroupID string
+-				if allGroup, err := am.Store.GetGroupByName(ctx, store.LockingStrengthNone, accountID, types.GroupAllName); err == nil {
+-					allGroupID = allGroup.ID
+-				} else {
+-					log.WithContext(ctx).Debugf("get All group for IPv6 allocation: %v", err)
+-				}
+-				allocate = peerWillHaveIPv6(settings, peerAddConfig.GroupsToAdd, allGroupID)
++			rejectLabelCollision = settings.PeerHostnameCollisionRejected
++			network, err := transaction.GetAccountNetwork(ctx, store.LockingStrengthNone, accountID)
++			if err != nil {
++				return fmt.Errorf("get account network: %w", err)
++			}
++			netPrefix, err := netip.ParsePrefix(network.Net.String())
++			if err != nil {
++				return fmt.Errorf("parse network prefix: %w", err)
+ 			}
+-			if allocate {
+-				v6Prefix, err := netip.ParsePrefix(network.NetV6.String())
++			freeIP, err = allocateEnrollmentPeerIP(ctx, transaction, accountID, netPrefix, settings.PeerIPAllocationMode)
++			if err != nil {
++				return err
++			}
++
++			freeLabel = hostLabel
++			if !rejectLabelCollision && (ephemeral || labelTaken) {
++				freeLabel, err = getPeerIPDNSLabel(freeIP, peer.Meta.Hostname)
+ 				if err != nil {
+-					return nil, nil, nil, false, fmt.Errorf("parse IPv6 prefix: %w", err)
++					return fmt.Errorf("get free DNS label: %w", err)
+ 				}
+-				freeIPv6, err := types.AllocateRandomPeerIPv6(v6Prefix)
+-				if err != nil {
+-					return nil, nil, nil, false, fmt.Errorf("allocate peer IPv6: %w", err)
++				if settings.PeerIPAllocationMode.Effective() == types.PeerIPAllocationSequential {
++					// A reused IP might already appear in another peer's DNS label.
++					// Use the unique peer ID instead of skipping a free address.
++					taken, err := peerLabelTaken(ctx, transaction, accountID, freeLabel)
++					if err != nil {
++						return err
++					}
++					if taken {
++						freeLabel = fmt.Sprintf("peer-%s-%d", newPeer.ID, attempt)
++					}
++				}
++			}
++			newPeer.DNSLabel = freeLabel
++			newPeer.IP = freeIP
++
++			newPeer.IPv6 = netip.Addr{}
++			if len(settings.IPv6EnabledGroups) > 0 && network.NetV6.IP != nil {
++				// Embedded proxy peers are not group members but participate in any
++				// IPv6-enabled overlay so reverse-proxy traffic reaches v6-only peers.
++				allocate := peer.ProxyMeta.Embedded
++				if !allocate {
++					var allGroupID string
++					if allGroup, err := transaction.GetGroupByName(ctx, store.LockingStrengthNone, accountID, types.GroupAllName); err == nil {
++						allGroupID = allGroup.ID
++					} else {
++						log.WithContext(ctx).Debugf("get All group for IPv6 allocation: %v", err)
++					}
++					allocate = peerWillHaveIPv6(settings, peerAddConfig.GroupsToAdd, allGroupID)
++				}
++				if allocate {
++					v6Prefix, err := netip.ParsePrefix(network.NetV6.String())
++					if err != nil {
++						return fmt.Errorf("parse IPv6 prefix: %w", err)
++					}
++					freeIPv6, err := types.AllocateRandomPeerIPv6(v6Prefix)
++					if err != nil {
++						return fmt.Errorf("allocate peer IPv6: %w", err)
++					}
++					newPeer.IPv6 = freeIPv6
+ 				}
+-				newPeer.IPv6 = freeIPv6
+ 			}
+-		}
+ 
+-		insertErr = am.Store.ExecuteInTransaction(ctx, func(transaction store.Store) error {
+ 			err = transaction.AddPeerToAccount(ctx, newPeer)
+ 			if err != nil {
+ 				return err
+diff --git a/management/server/peer_test.go b/management/server/peer_test.go
+index edb05a2..9123de4 100644
+--- a/management/server/peer_test.go
++++ b/management/server/peer_test.go
+@@ -3340,6 +3340,7 @@ func TestAddPeer_IPCollisionKeepsLabel(t *testing.T) {
+ 
+ 			account := newAccountWithId(context.Background(), "test-account", "owner", "", "", "", false)
+ 			account.Settings.PeerHostnameCollisionRejected = rejectCollision
++			account.Settings.PeerIPAllocationMode = types.PeerIPAllocationRandom
+ 			_, smallNet, err := net.ParseCIDR("100.64.0.0/26")
+ 			require.NoError(t, err)
+ 			account.Network.Net = *smallNet
+@@ -3696,3 +3697,93 @@ func TestPeerLookupErrorKeepsTransientStoreErrors(t *testing.T) {
+ 	require.True(t, ok, "expected a status error, got %v", err)
+ 	assert.Equal(t, status.Internal, errStatus.Type(), "a store failure must not look like an unregistered peer")
+ }
++
++func TestAddPeer_SequentialAllocation(t *testing.T) {
++	manager, _ := createManagerWithNetworkMapStore(t)
++	ctx := context.Background()
++	account := newAccountWithId(ctx, "sequential-account", "owner", "", "", "", false)
++	_, subnet, err := net.ParseCIDR("100.64.0.0/28")
++	require.NoError(t, err)
++	account.Network.Net = *subnet
++	account.Settings.NetworkRange = netip.MustParsePrefix(subnet.String())
++	require.NoError(t, manager.Store.SaveAccount(ctx, account))
++
++	setupKey, err := manager.CreateSetupKey(ctx, account.Id, "key", types.SetupKeyReusable, time.Hour, nil, 100, "owner", false, false)
++	require.NoError(t, err)
++
++	add := func(name string) (*nbpeer.Peer, error) {
++		key, err := wgtypes.GenerateKey()
++		if err != nil {
++			return nil, err
++		}
++		peer, _, _, _, err := manager.AddPeer(ctx, "", setupKey.Key, "", &nbpeer.Peer{
++			Key: key.PublicKey().String(), Meta: nbpeer.PeerSystemMeta{Hostname: name, OS: "linux"},
++		}, false)
++		return peer, err
++	}
++	first, err := add("gateway")
++	require.NoError(t, err)
++	assert.Equal(t, netip.MustParseAddr("100.64.0.1"), first.IP, "sequential is the default")
++	second, err := add("device")
++	require.NoError(t, err)
++	assert.Equal(t, netip.MustParseAddr("100.64.0.2"), second.IP, "next registration uses next IP")
++	require.NoError(t, manager.DeletePeer(ctx, account.Id, second.ID, "owner"))
++
++	// More concurrent registrations than the retry budget. All must succeed.
++	const count = 12
++	type result struct {
++		peer *nbpeer.Peer
++		err  error
++	}
++	results := make(chan result, count)
++	start := make(chan struct{})
++	for i := range count {
++		go func() {
++			<-start
++			peer, err := add(fmt.Sprintf("device-%d", i))
++			results <- result{peer, err}
++		}()
++	}
++	close(start)
++	addresses := make(map[netip.Addr]bool, count)
++	for range count {
++		r := <-results
++		require.NoError(t, r.err)
++		require.NotNil(t, r.peer)
++		assert.False(t, addresses[r.peer.IP], "duplicate peer IP %s", r.peer.IP)
++		addresses[r.peer.IP] = true
++	}
++	for i := 2; i <= 13; i++ {
++		assert.True(t, addresses[netip.MustParseAddr(fmt.Sprintf("100.64.0.%d", i))], "missing address %d", i)
++	}
++	_, err = add("network-full")
++	require.Error(t, err, "reserved addresses must not be assigned")
++	persisted, err := manager.Store.GetPeerByID(ctx, nbstore.LockingStrengthNone, account.Id, first.ID)
++	require.NoError(t, err)
++	assert.Equal(t, first.IP, persisted.IP, "existing addresses remain unchanged")
++}
++
++func TestAddPeer_SequentialDNSLabelCollision(t *testing.T) {
++	manager, _ := createManagerWithNetworkMapStore(t)
++	ctx := context.Background()
++	account := newAccountWithId(ctx, "sequential-label-account", "owner", "", "", "", false)
++	_, subnet, err := net.ParseCIDR("100.64.0.0/29")
++	require.NoError(t, err)
++	account.Network.Net = *subnet
++	require.NoError(t, manager.Store.SaveAccount(ctx, account))
++	add := func(name string) *nbpeer.Peer {
++		key, err := wgtypes.GenerateKey()
++		require.NoError(t, err)
++		peer, _, _, _, err := manager.AddPeer(ctx, "", "", "owner", &nbpeer.Peer{
++			Key: key.PublicKey().String(), Meta: nbpeer.PeerSystemMeta{Hostname: name},
++		}, false)
++		require.NoError(t, err)
++		return peer
++	}
++	first := add("device-0-3")
++	second := add("device")
++	third := add("device")
++	assert.Equal(t, netip.MustParseAddr("100.64.0.3"), third.IP, "DNS label collisions must not skip available IPs")
++	assert.NotEqual(t, first.DNSLabel, third.DNSLabel, "suffix must not duplicate an existing label")
++	assert.NotEqual(t, second.DNSLabel, third.DNSLabel, "hostname must not duplicate an existing label")
++}
+diff --git a/management/server/policy.go b/management/server/policy.go
+index f690d19..936d24d 100644
+--- a/management/server/policy.go
++++ b/management/server/policy.go
+@@ -15,6 +15,7 @@ import (
+ 	"github.com/netbirdio/netbird/management/server/activity"
+ 	"github.com/netbirdio/netbird/management/server/affectedpeers"
+ 	"github.com/netbirdio/netbird/management/server/posture"
++	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
+ 	"github.com/netbirdio/netbird/shared/management/status"
+ )
+ 
+@@ -170,6 +171,14 @@ func (am *DefaultAccountManager) ListPolicies(ctx context.Context, accountID, us
+ // validatePolicy validates the policy and its rules. For updates it returns
+ // the existing policy loaded from the store so callers can avoid a second read.
+ func validatePolicy(ctx context.Context, transaction store.Store, accountID string, policy *types.Policy) (*types.Policy, error) {
++	if policy == nil {
++		return nil, status.Errorf(status.InvalidArgument, "nil policy")
++	}
++	for _, rule := range policy.Rules {
++		if rule == nil {
++			return nil, status.Errorf(status.InvalidArgument, "nil policy rule")
++		}
++	}
+ 	var existingPolicy *types.Policy
+ 	if policy.ID != "" {
+ 		var err error
+@@ -205,6 +214,21 @@ func validatePolicy(ctx context.Context, transaction store.Store, accountID stri
+ 	}
+ 
+ 	for i, rule := range policy.Rules {
++		if nmdata.IsRoutedSource(nmdata.Resource{ID: rule.DestinationResource.ID, Type: string(rule.DestinationResource.Type)}) {
++			return nil, status.Errorf(status.InvalidArgument, "routed subnets are supported only as policy sources")
++		}
++		source := nmdata.Resource{ID: rule.SourceResource.ID, Type: string(rule.SourceResource.Type)}
++		routedSource := nmdata.IsRoutedSource(source)
++		if routedSource && policy.Enabled && rule.Enabled {
++			if !rule.ValidRoutedSourceRule(policy.SourcePostureChecks) {
++				return nil, status.Errorf(status.InvalidArgument, "routed source requires a one-way accept rule to peers, without posture checks or identity-based access")
++			}
++			id, prefix, _ := nmdata.ParseRoutedSource(source)
++			route, err := transaction.GetRouteByID(ctx, store.LockingStrengthNone, accountID, id)
++			if err != nil || route == nil || !nmdata.EligibleRoutedSource(types.TwinRoute(route), prefix) {
++				return nil, status.Errorf(status.InvalidArgument, "selected routed source must be an enabled, non-masqueraded IPv4 subnet with one explicit routing peer")
++			}
++		}
+ 		ruleCopy := rule.Copy()
+ 		if ruleCopy.ID == "" {
+ 			ruleCopy.ID = policy.ID // TODO: when policy can contain multiple rules, need refactor
+@@ -213,6 +237,9 @@ func validatePolicy(ctx context.Context, transaction store.Store, accountID stri
+ 
+ 		ruleCopy.Sources = getValidGroupIDs(groups, ruleCopy.Sources)
+ 		ruleCopy.Destinations = getValidGroupIDs(groups, ruleCopy.Destinations)
++		if routedSource && policy.Enabled && rule.Enabled && !ruleCopy.ValidRoutedSourceRule(policy.SourcePostureChecks) {
++			return nil, status.Errorf(status.InvalidArgument, "routed source requires a valid destination peer or group")
++		}
+ 		policy.Rules[i] = ruleCopy
+ 	}
+ 
+diff --git a/management/server/routed_source_policy_test.go b/management/server/routed_source_policy_test.go
+new file mode 100644
+index 0000000..bde00dc
+--- /dev/null
++++ b/management/server/routed_source_policy_test.go
+@@ -0,0 +1,65 @@
++package server
++
++import (
++	"context"
++	"net/netip"
++	"testing"
++
++	"github.com/netbirdio/netbird/management/server/store"
++	"github.com/netbirdio/netbird/management/server/types"
++	"github.com/netbirdio/netbird/route"
++	"github.com/netbirdio/netbird/shared/management/status"
++	"github.com/stretchr/testify/require"
++	"go.uber.org/mock/gomock"
++)
++
++func TestValidateRoutedSourcePolicy(t *testing.T) {
++	for _, tc := range []struct {
++		name         string
++		change       func(*types.Policy, *route.Route)
++		expectLookup bool
++		missing      bool
++		valid        bool
++	}{
++		{"valid", func(*types.Policy, *route.Route) {}, true, false, true},
++		{"disabled can be edited after route removal", func(p *types.Policy, _ *route.Route) { p.Enabled = false }, false, false, true},
++		{"wrong account or missing route", func(*types.Policy, *route.Route) {}, true, true, false},
++		{"masquerading", func(_ *types.Policy, r *route.Route) { r.Masquerade = true }, true, false, false},
++		{"wrong CIDR", func(_ *types.Policy, r *route.Route) { r.Network = netip.MustParsePrefix("10.231.0.0/16") }, true, false, false},
++		{"two-way", func(p *types.Policy, _ *route.Route) { p.Rules[0].Bidirectional = true }, false, false, false},
++		{"posture check", func(p *types.Policy, _ *route.Route) { p.SourcePostureChecks = []string{"posture"} }, false, false, false},
++		{"mixed sources", func(p *types.Policy, _ *route.Route) { p.Rules[0].Sources = []string{"field"} }, false, false, false},
++		{"malformed source", func(p *types.Policy, _ *route.Route) { p.Rules[0].SourceResource.ID = "route:invalid" }, false, false, false},
++		{"non-peer destination", func(p *types.Policy, _ *route.Route) {
++			p.Rules[0].Destinations = nil
++			p.Rules[0].DestinationResource = types.Resource{ID: "other", Type: types.ResourceTypeSubnet}
++		}, false, false, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			p := &types.Policy{Name: "Office to field", Enabled: true, Rules: []*types.PolicyRule{{
++				Enabled: true, Action: types.PolicyTrafficActionAccept, Protocol: types.PolicyRuleProtocolICMP,
++				SourceResource: types.Resource{ID: "route:office:10.231.40.0/22", Type: types.ResourceTypeSubnet},
++				Destinations:   []string{"field"},
++			}}}
++			r := &route.Route{ID: "office", Enabled: true, Peer: "gateway", NetworkType: route.IPv4Network, Network: netip.MustParsePrefix("10.231.40.0/22")}
++			tc.change(p, r)
++			mockStore := store.NewMockStore(gomock.NewController(t))
++			mockStore.EXPECT().GetGroupsByIDs(gomock.Any(), store.LockingStrengthNone, "account", gomock.Any()).Return(map[string]*types.Group{"field": {ID: "field"}}, nil)
++			mockStore.EXPECT().GetPostureChecksByIDs(gomock.Any(), store.LockingStrengthNone, "account", gomock.Any()).Return(nil, nil)
++			if tc.expectLookup {
++				call := mockStore.EXPECT().GetRouteByID(gomock.Any(), store.LockingStrengthNone, "account", "office")
++				if tc.missing {
++					call.Return(nil, status.NewRouteNotFoundError("office"))
++				} else {
++					call.Return(r, nil)
++				}
++			}
++			_, err := validatePolicy(context.Background(), mockStore, "account", p)
++			if tc.valid {
++				require.NoError(t, err)
++			} else {
++				require.Error(t, err)
++			}
++		})
++	}
++}
+diff --git a/management/server/store/sql_store_account.go b/management/server/store/sql_store_account.go
+index 0596f34..1424003 100644
+--- a/management/server/store/sql_store_account.go
++++ b/management/server/store/sql_store_account.go
+@@ -801,7 +801,7 @@ func (s *SqlStore) getAccount(ctx context.Context, accountID string) (*types.Acc
+ 			settings_routing_peer_dns_resolution_enabled, settings_dns_domain, settings_network_range,
+ 			settings_network_range_v6, settings_ipv6_enabled_groups, settings_lazy_connection_enabled,
+ 			settings_local_mfa_enabled, settings_metrics_push_enabled, settings_agent_network_only,
+-			settings_peer_hostname_collision_rejected,
++			settings_peer_hostname_collision_rejected, settings_peer_ip_allocation_mode,
+ 			settings_dashboard_features, settings_auto_update_version, settings_auto_update_always,
+ 			settings_peer_expose_enabled, settings_peer_expose_groups, settings_pq_mlkem_mode,
+ 			-- Embedded ExtraSettings
+@@ -827,6 +827,7 @@ func (s *SqlStore) getAccount(ctx context.Context, accountID string) (*types.Acc
+ 		sLazyConnectionEnabled           sql.NullBool
+ 		sLocalMFAEnabled                 sql.NullBool
+ 		sMetricsPushEnabled              sql.NullBool
++		sPeerIPAllocationMode            sql.NullString
+ 		sPeerHostnameCollisionRejected   sql.NullBool
+ 		sAgentNetworkOnly                sql.NullBool
+ 		sDashboardFeatures               sql.NullString
+@@ -858,7 +859,7 @@ func (s *SqlStore) getAccount(ctx context.Context, accountID string) (*types.Acc
+ 		&sRoutingPeerDNSResolutionEnabled, &sDNSDomain, &sNetworkRange,
+ 		&sNetworkRangeV6, &sIPv6EnabledGroups, &sLazyConnectionEnabled,
+ 		&sLocalMFAEnabled, &sMetricsPushEnabled, &sAgentNetworkOnly,
+-		&sPeerHostnameCollisionRejected,
++		&sPeerHostnameCollisionRejected, &sPeerIPAllocationMode,
+ 		&sDashboardFeatures, &autoUpdateVersion, &autoUpdateAlways,
+ 		&peerExposeEnabled, &peerExposeGroups, &sPQMLKEMMode,
+ 		&sExtraPeerApprovalEnabled, &sExtraUserApprovalRequired,
+@@ -932,6 +933,9 @@ func (s *SqlStore) getAccount(ctx context.Context, accountID string) (*types.Acc
+ 	if sMetricsPushEnabled.Valid {
+ 		account.Settings.MetricsPushEnabled = sMetricsPushEnabled.Bool
+ 	}
++	if sPeerIPAllocationMode.Valid {
++		account.Settings.PeerIPAllocationMode = types.PeerIPAllocationMode(sPeerIPAllocationMode.String)
++	}
+ 	if sPeerHostnameCollisionRejected.Valid {
+ 		account.Settings.PeerHostnameCollisionRejected = sPeerHostnameCollisionRejected.Bool
+ 	}
+diff --git a/management/server/store/sql_store_account_test.go b/management/server/store/sql_store_account_test.go
+index 6fc5ff0..15724cb 100644
+--- a/management/server/store/sql_store_account_test.go
++++ b/management/server/store/sql_store_account_test.go
+@@ -288,7 +288,8 @@ func Test_AccountSettings_SaveAndRetrieve(t *testing.T) {
+ 		settings := types.Settings{}
+ 		numOfExportedFields, err := populateFields.PopulateAll(reflect.ValueOf(&settings).Elem())
+ 		assert.NoError(t, err)
+-		assert.Equal(t, 29, numOfExportedFields)
++		assert.Equal(t, 30, numOfExportedFields)
++		settings.PeerIPAllocationMode = types.PeerIPAllocationRandom
+ 		account.Settings = &settings
+ 
+ 		err = store.SaveAccount(context.Background(), account)
+@@ -1009,3 +1010,24 @@ func TestSqlStore_GetAnyAccountID(t *testing.T) {
+ 		assert.Empty(t, accountID)
+ 	})
+ }
++
++func TestSqlite_PeerIPAllocationModeMigration(t *testing.T) {
++	t.Setenv("NETBIRD_STORE_ENGINE", string(types.SqliteStoreEngine))
++	ctx := context.Background()
++	// The fixture predates the allocation mode field. Startup must migrate it.
++	store, cleanup, err := NewTestStoreFromSQL(ctx, "../testdata/store.sql", t.TempDir())
++	require.NoError(t, err)
++	t.Cleanup(cleanup)
++	const accountID = "bf1c8084-ba50-4ce7-9439-34653001fc3b"
++	account, err := store.GetAccount(ctx, accountID)
++	require.NoError(t, err)
++	assert.Equal(t, types.PeerIPAllocationSequential, account.Settings.PeerIPAllocationMode, "legacy accounts default to sequential")
++	savedPeers := account.GetTakenIPs()
++	require.NotEmpty(t, savedPeers, "legacy fixture must contain a peer")
++	account.Settings.PeerIPAllocationMode = types.PeerIPAllocationRandom
++	require.NoError(t, store.SaveAccountSettings(ctx, accountID, account.Settings))
++	updated, err := store.GetAccount(ctx, accountID)
++	require.NoError(t, err)
++	assert.Equal(t, types.PeerIPAllocationRandom, updated.Settings.PeerIPAllocationMode, "mode persists")
++	assert.ElementsMatch(t, savedPeers, updated.GetTakenIPs(), "upgrading or changing mode must not renumber peers")
++}
+diff --git a/management/server/types/account.go b/management/server/types/account.go
+index 634cd8c..61ff2c7 100644
+--- a/management/server/types/account.go
++++ b/management/server/types/account.go
+@@ -924,7 +924,7 @@ func PeerSSHEnabledFromPolicies(policies []*Policy, peerID string, peerGroupIDs
+ 		}
+ 
+ 		for _, rule := range policy.Rules {
+-			if !rule.Enabled || rule.Action != PolicyTrafficActionAccept {
++			if rule == nil || !rule.Enabled || rule.Action != PolicyTrafficActionAccept || nmdata.IsRoutedSource(twinResource(rule.SourceResource)) {
+ 				continue
+ 			}
+ 
+@@ -977,6 +977,9 @@ func GetAllRoutePoliciesFromGroups(account *Account, accessControlGroups []strin
+ 
+ 		for _, policy := range account.Policies {
+ 			for _, rule := range policy.Rules {
++				if rule == nil || nmdata.IsRoutedSource(twinResource(rule.SourceResource)) {
++					continue
++				}
+ 				exist := slices.ContainsFunc(rule.Destinations, func(groupID string) bool {
+ 					return groupID == group.ID
+ 				})
+@@ -1049,6 +1052,9 @@ func (a *Account) GetPoliciesForNetworkResource(resourceId string) []*Policy {
+ 				continue
+ 			}
+ 
++			if nmdata.IsRoutedSource(twinResource(rule.SourceResource)) {
++				continue
++			}
+ 			if rule.DestinationResource.ID == resourceId {
+ 				resourceAppliedPolicies = append(resourceAppliedPolicies, policy)
+ 				break
+diff --git a/management/server/types/account_networkmapdata.go b/management/server/types/account_networkmapdata.go
+index 7b9829c..97992ed 100644
+--- a/management/server/types/account_networkmapdata.go
++++ b/management/server/types/account_networkmapdata.go
+@@ -283,6 +283,12 @@ func twinPolicy(p *Policy) *nmdata.Policy {
+ 	}
+ }
+ 
++// ValidRoutedSourceRule validates the routed-source policy against the
++// same constraints used by both network map calculators.
++func (r *PolicyRule) ValidRoutedSourceRule(postureChecks []string) bool {
++	return nmdata.ValidRoutedSourceRule(twinRule(r), postureChecks)
++}
++
+ func twinRule(r *PolicyRule) *nmdata.PolicyRule {
+ 	if r == nil {
+ 		return nil
+diff --git a/management/server/types/network.go b/management/server/types/network.go
+index fdb8cb5..1158f31 100644
+--- a/management/server/types/network.go
++++ b/management/server/types/network.go
+@@ -149,6 +149,25 @@ func AllocatePeerIP(prefix netip.Prefix, takenIps []netip.Addr) (netip.Addr, err
+ 	return netip.Addr{}, status.Errorf(status.PreconditionFailed, "network %s is out of IPs", prefix.String())
+ }
+ 
++// AllocateSequentialPeerIP returns the lowest assignable, unused IPv4 address.
++func AllocateSequentialPeerIP(prefix netip.Prefix, takenIPs []netip.Addr) (netip.Addr, error) {
++	if err := validateIPv4Prefix(prefix); err != nil {
++		return netip.Addr{}, err
++	}
++	baseIP, firstOffset, lastOffset := ipv4PeerRange(prefix)
++	taken := make(map[netip.Addr]struct{}, len(takenIPs))
++	for _, ip := range takenIPs {
++		taken[ip.Unmap()] = struct{}{}
++	}
++	for offset := firstOffset; offset <= lastOffset; offset++ {
++		candidate := uint32ToIP(baseIP + offset)
++		if _, exists := taken[candidate]; !exists {
++			return candidate, nil
++		}
++	}
++	return netip.Addr{}, status.Errorf(status.PreconditionFailed, "network %s is out of IPs", prefix.String())
++}
++
+ // AllocateRandomPeerIP picks a random available IP from a netip.Prefix.
+ func AllocateRandomPeerIP(prefix netip.Prefix) (netip.Addr, error) {
+ 	if err := validateIPv4Prefix(prefix); err != nil {
+diff --git a/management/server/types/network_test.go b/management/server/types/network_test.go
+index aee59f7..851cedd 100644
+--- a/management/server/types/network_test.go
++++ b/management/server/types/network_test.go
+@@ -354,3 +354,36 @@ func TestAllocateRandomPeerIPv6_NonByteBoundary(t *testing.T) {
+ 		assert.Equal(t, prefixBytes[7]&0xf0, b[7]&0xf0, "partial byte network bits should be preserved for /60")
+ 	}
+ }
++
++func TestAllocateSequentialPeerIP(t *testing.T) {
++	prefix := netip.MustParsePrefix("100.64.0.0/29")
++	taken := []netip.Addr{
++		netip.MustParseAddr("100.64.0.3"),
++		netip.MustParseAddr("::ffff:100.64.0.1"),
++		netip.MustParseAddr("100.64.0.8"),
++	}
++	for _, expected := range []string{"100.64.0.2", "100.64.0.4", "100.64.0.5"} {
++		ip, err := AllocateSequentialPeerIP(prefix, taken)
++		require.NoError(t, err)
++		assert.Equal(t, netip.MustParseAddr(expected), ip, "must choose the lowest free IP")
++		taken = append(taken, ip)
++	}
++	_, err := AllocateSequentialPeerIP(prefix, taken)
++	require.Error(t, err, "must not allocate the DNS resolver or broadcast address")
++
++	for _, prefix := range []netip.Prefix{netip.MustParsePrefix("100.64.0.0/31"), netip.MustParsePrefix("fd00::/64"), {}} {
++		_, err := AllocateSequentialPeerIP(prefix, nil)
++		require.Error(t, err, "invalid prefix %s", prefix)
++	}
++
++	prefix = netip.MustParsePrefix("100.64.0.0/22")
++	taken = nil
++	ip := prefix.Addr().Next()
++	for range 255 {
++		taken = append(taken, ip)
++		ip = ip.Next()
++	}
++	got, err := AllocateSequentialPeerIP(prefix, taken)
++	require.NoError(t, err)
++	assert.Equal(t, netip.MustParseAddr("100.64.1.0"), got, "interior .0 addresses are valid in a /22")
++}
+diff --git a/management/server/types/settings.go b/management/server/types/settings.go
+index 82dae6d..4b74a28 100644
+--- a/management/server/types/settings.go
++++ b/management/server/types/settings.go
+@@ -80,6 +80,9 @@ type Settings struct {
+ 	// MetricsPushEnabled globally enables or disables client metrics push for the account
+ 	MetricsPushEnabled bool `gorm:"default:false"`
+ 
++	// PeerIPAllocationMode controls how newly enrolled peers receive an IPv4 address.
++	PeerIPAllocationMode PeerIPAllocationMode `gorm:"column:peer_ip_allocation_mode;default:'sequential'"`
++
+ 	// PeerHostnameCollisionRejected rejects registering or renaming a peer to a hostname
+ 	// already used by another peer of the account instead of suffixing it
+ 	PeerHostnameCollisionRejected bool `gorm:"default:false"`
+@@ -110,6 +113,26 @@ type Settings struct {
+ 	LocalMfaEnabled bool
+ }
+ 
++// PeerIPAllocationMode determines how new peers receive IPv4 addresses.
++type PeerIPAllocationMode string
++
++const (
++	PeerIPAllocationRandom     PeerIPAllocationMode = "random"
++	PeerIPAllocationSequential PeerIPAllocationMode = "sequential"
++)
++
++func (m PeerIPAllocationMode) Valid() bool {
++	return m == PeerIPAllocationRandom || m == PeerIPAllocationSequential
++}
++
++// Effective returns the default for accounts created before this setting existed.
++func (m PeerIPAllocationMode) Effective() PeerIPAllocationMode {
++	if m == "" {
++		return PeerIPAllocationSequential
++	}
++	return m
++}
++
+ // Copy copies the Settings struct
+ func (s *Settings) Copy() *Settings {
+ 	settings := &Settings{
+@@ -135,6 +158,7 @@ func (s *Settings) Copy() *Settings {
+ 		AutoUpdateAlways:                s.AutoUpdateAlways,
+ 		IPv6EnabledGroups:               slices.Clone(s.IPv6EnabledGroups),
+ 		MetricsPushEnabled:              s.MetricsPushEnabled,
++		PeerIPAllocationMode:            s.PeerIPAllocationMode,
+ 		PeerHostnameCollisionRejected:   s.PeerHostnameCollisionRejected,
+ 		AgentNetworkOnly:                s.AgentNetworkOnly,
+ 		PQMLKEMMode:                     s.PQMLKEMMode,
+diff --git a/shared/management/client/grpc.go b/shared/management/client/grpc.go
+index ffdc179..3cf206e 100644
+--- a/shared/management/client/grpc.go
++++ b/shared/management/client/grpc.go
+@@ -27,6 +27,7 @@ import (
+ 	"github.com/netbirdio/netbird/encryption"
+ 	"github.com/netbirdio/netbird/shared/management/domain"
+ 	nbmgmtgrpc "github.com/netbirdio/netbird/shared/management/grpc"
++	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
+ 	"github.com/netbirdio/netbird/shared/management/proto"
+ 	"github.com/netbirdio/netbird/util/wsproxy"
+ )
+@@ -1103,6 +1104,9 @@ func peerCapabilities(info system.Info) []proto.PeerCapability {
+ 		proto.PeerCapability_PeerCapabilitySourcePrefixes,
+ 		proto.PeerCapability_PeerCapabilityPQMLKEM,
+ 	}
++	if info.GoOS == "linux" {
++		caps = append(caps, proto.PeerCapability(nmdata.RoutedSourceCapability))
++	}
+ 	if !info.DisableIPv6 {
+ 		caps = append(caps, proto.PeerCapability_PeerCapabilityIPv6Overlay)
+ 	}
+diff --git a/shared/management/http/api/openapi.yml b/shared/management/http/api/openapi.yml
+index 8de6066..681bd4c 100644
+--- a/shared/management/http/api/openapi.yml
++++ b/shared/management/http/api/openapi.yml
+@@ -380,6 +380,12 @@ components:
+           description: Enables or disables client metrics push for all peers in the account
+           type: boolean
+           example: false
++        peer_ip_allocation_mode:
++          description: IPv4 allocation strategy for newly enrolled peers. Sequential assigns the lowest available address and reuses gaps. Existing peer addresses are not changed. Omitted on update, the current mode is kept.
++          type: string
++          enum: ["random", "sequential"]
++          default: "sequential"
++          example: "sequential"
+         peer_hostname_collision_rejected:
+           description: When enabled, registering or renaming a peer to a hostname already used by another peer in the account fails instead of receiving an IP-based suffix. Applies to ephemeral peers as well.
+           type: boolean
+diff --git a/shared/management/http/api/types.gen.go b/shared/management/http/api/types.gen.go
+index acc5085..61c46c0 100644
+--- a/shared/management/http/api/types.gen.go
++++ b/shared/management/http/api/types.gen.go
+@@ -38,6 +38,24 @@ func (e AccessRestrictionsCrowdsecMode) Valid() bool {
+ 	}
+ }
+ 
++// Defines values for AccountSettingsPeerIpAllocationMode.
++const (
++	AccountSettingsPeerIpAllocationModeRandom     AccountSettingsPeerIpAllocationMode = "random"
++	AccountSettingsPeerIpAllocationModeSequential AccountSettingsPeerIpAllocationMode = "sequential"
++)
++
++// Valid indicates whether the value is a known member of the AccountSettingsPeerIpAllocationMode enum.
++func (e AccountSettingsPeerIpAllocationMode) Valid() bool {
++	switch e {
++	case AccountSettingsPeerIpAllocationModeRandom:
++		return true
++	case AccountSettingsPeerIpAllocationModeSequential:
++		return true
++	default:
++		return false
++	}
++}
++
+ // Defines values for AccountSettingsPqMlkemMode.
+ const (
+ 	AccountSettingsPqMlkemModeOff        AccountSettingsPqMlkemMode = "off"
+@@ -1750,6 +1768,9 @@ type AccountSettings struct {
+ 	// PeerInactivityExpirationEnabled Enables or disables peer inactivity expiration globally. After peer's session has expired the user has to log in (authenticate). Applies only to peers that were added by a user (interactive SSO login).
+ 	PeerInactivityExpirationEnabled bool `json:"peer_inactivity_expiration_enabled"`
+ 
++	// PeerIpAllocationMode IPv4 allocation strategy for newly enrolled peers. Sequential assigns the lowest available address and reuses gaps. Existing peer addresses are not changed. Omitted on update, the current mode is kept.
++	PeerIpAllocationMode *AccountSettingsPeerIpAllocationMode `json:"peer_ip_allocation_mode,omitempty"`
++
+ 	// PeerLoginExpiration Period of time after which peer login expires (seconds).
+ 	PeerLoginExpiration int `json:"peer_login_expiration"`
+ 
+@@ -1766,6 +1787,9 @@ type AccountSettings struct {
+ 	RoutingPeerDnsResolutionEnabled *bool `json:"routing_peer_dns_resolution_enabled,omitempty"`
+ }
+ 
++// AccountSettingsPeerIpAllocationMode IPv4 allocation strategy for newly enrolled peers. Sequential assigns the lowest available address and reuses gaps. Existing peer addresses are not changed. Omitted on update, the current mode is kept.
++type AccountSettingsPeerIpAllocationMode string
++
+ // AccountSettingsPqMlkemMode Minimum ML-KEM post-quantum mode for peers that support it. A peer runs the stricter of this mode and its local setting, so "off" leaves the local setting in charge and never turns ML-KEM off on a peer. "strict" blocks traffic to a peer until the ML-KEM key is established; embedded proxy peers run at most "permissive". Omitted on update, the current mode is kept.
+ type AccountSettingsPqMlkemMode string
+ 
+diff --git a/shared/management/networkmap/encode.go b/shared/management/networkmap/encode.go
+index 885263f..5991eec 100644
+--- a/shared/management/networkmap/encode.go
++++ b/shared/management/networkmap/encode.go
+@@ -73,7 +73,16 @@ func ToProtocolFirewallRules(rules []*types.FirewallRule, includeIPv6, useSource
+ 			Port:      rule.Port,
+ 		}
+ 
+-		if useSourcePrefixes && rule.PeerIP != "" {
++		if rule.SourcePrefix.IsValid() {
++			if !useSourcePrefixes || rule.SourcePrefix.Bits() == 0 {
++				continue
++			}
++			encoded, err := netiputil.EncodePrefix(rule.SourcePrefix.Masked())
++			if err != nil {
++				continue
++			}
++			fwRule.SourcePrefixes = [][]byte{encoded}
++		} else if useSourcePrefixes && rule.PeerIP != "" {
+ 			result = append(result, populateSourcePrefixes(fwRule, rule, includeIPv6)...)
+ 		}
+ 
+diff --git a/shared/management/networkmap/envelope.go b/shared/management/networkmap/envelope.go
+index 9096e23..a478819 100644
+--- a/shared/management/networkmap/envelope.go
++++ b/shared/management/networkmap/envelope.go
+@@ -4,7 +4,9 @@ import (
+ 	"context"
+ 	"encoding/base64"
+ 	"fmt"
++	"runtime"
+ 
++	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
+ 	"github.com/netbirdio/netbird/shared/management/proto"
+ 	"github.com/netbirdio/netbird/shared/management/types"
+ )
+@@ -57,6 +59,10 @@ func EnvelopeToNetworkMap(ctx context.Context, env *proto.NetworkMapEnvelope, lo
+ 	if localPeer == nil {
+ 		return nil, fmt.Errorf("receiving peer (wg_key prefix %q) not found among %d decoded peers — components have no PeerID, Calculate would return empty", trimKey(localPeerKey), len(components.Peers))
+ 	}
++	// This binary understands routed sources; older clients are not sent those policies.
++	if runtime.GOOS == "linux" && !localPeer.HasCapability(nmdata.RoutedSourceCapability) {
++		localPeer.Meta.Capabilities = append(localPeer.Meta.Capabilities, nmdata.RoutedSourceCapability)
++	}
+ 	components.PeerID = canonicalKey
+ 	components.SkipRouteFirewallRules = skipRouteFirewallRules
+ 
+diff --git a/shared/management/networkmap/networkmapcompute.go b/shared/management/networkmap/networkmapcompute.go
+index 9e0243e..ad53eed 100644
+--- a/shared/management/networkmap/networkmapcompute.go
++++ b/shared/management/networkmap/networkmapcompute.go
+@@ -399,7 +399,9 @@ func (nmd *NetworkMapData) getPeersGroupsPoliciesRoutes(
+ 				}
+ 			}
+ 
+-			authReqs.collectFor(rule, peerSSHEnabled, peerInSources, peerInDestinations)
++			if !nmdata.IsRoutedSource(rule.SourceResource) {
++				authReqs.collectFor(rule, peerSSHEnabled, peerInSources, peerInDestinations)
++			}
+ 		}
+ 		if policyRelevant {
+ 			relevantPolicies = append(relevantPolicies, policy)
+diff --git a/shared/management/networkmap/nmdata/policy.go b/shared/management/networkmap/nmdata/policy.go
+index 7fa0c52..7b93643 100644
+--- a/shared/management/networkmap/nmdata/policy.go
++++ b/shared/management/networkmap/nmdata/policy.go
+@@ -82,6 +82,9 @@ func (r *PolicyRule) IsAccept() bool {
+ 
+ // PolicyRuleImpliesLegacySSH is the twin-typed sibling of types.PolicyRuleImpliesLegacySSH.
+ func PolicyRuleImpliesLegacySSH(rule *PolicyRule) bool {
++	if rule == nil || IsRoutedSource(rule.SourceResource) {
++		return false
++	}
+ 	return rule.Protocol == policyRuleProtocolALL ||
+ 		(rule.Protocol == policyRuleProtocolTCP && (portsIncludesSSH(rule.Ports) || portRangeIncludesSSH(rule.PortRanges)))
+ }
 diff --git a/shared/management/networkmap/nmdata/routed_source.go b/shared/management/networkmap/nmdata/routed_source.go
 new file mode 100644
+index 0000000..d2776cc
 --- /dev/null
 +++ b/shared/management/networkmap/nmdata/routed_source.go
 @@ -0,0 +1,91 @@
@@ -94,467 +1205,9 @@ new file mode 100644
 +		return false
 +	}
 +}
-diff --git a/shared/management/networkmap/nmdata/policy.go b/shared/management/networkmap/nmdata/policy.go
---- a/shared/management/networkmap/nmdata/policy.go
-+++ b/shared/management/networkmap/nmdata/policy.go
-@@ -82,6 +82,9 @@
- 
- // PolicyRuleImpliesLegacySSH is the twin-typed sibling of types.PolicyRuleImpliesLegacySSH.
- func PolicyRuleImpliesLegacySSH(rule *PolicyRule) bool {
-+	if rule == nil || IsRoutedSource(rule.SourceResource) {
-+		return false
-+	}
- 	return rule.Protocol == policyRuleProtocolALL ||
- 		(rule.Protocol == policyRuleProtocolTCP && (portsIncludesSSH(rule.Ports) || portRangeIncludesSSH(rule.PortRanges)))
- }
-diff --git a/shared/management/types/firewall_rule.go b/shared/management/types/firewall_rule.go
---- a/shared/management/types/firewall_rule.go
-+++ b/shared/management/types/firewall_rule.go
-@@ -3,6 +3,7 @@
- import (
- 	"context"
- 	"fmt"
-+	"net/netip"
- 	"reflect"
- 	"strconv"
- 	"strings"
-@@ -25,6 +26,9 @@
- 
- 	// PeerIP of the peer
- 	PeerIP string
-+
-+	// SourcePrefix is set only for explicit routed-source rules.
-+	SourcePrefix netip.Prefix
- 
- 	// Direction of the traffic
- 	Direction int
-diff --git a/shared/management/types/networkmap_components.go b/shared/management/types/networkmap_components.go
---- a/shared/management/types/networkmap_components.go
-+++ b/shared/management/types/networkmap_components.go
-@@ -205,7 +205,7 @@
- 		Routes:              append(filterAndExpandRoutes(networkResourcesRoutes, includeIPv6), routesUpdate...),
- 		DNSConfig:           dnsUpdate,
- 		OfflinePeers:        offlinePeers,
--		FirewallRules:       connRes.firewallRules,
-+		FirewallRules:       append(connRes.firewallRules, c.routedSourceFirewallRules(routesUpdate, networkResourcesRoutes)...),
- 		RoutesFirewallRules: append(networkResourcesFirewallRules, routesFirewallRules...),
- 		AuthorizedUsers:     connRes.authorizedUsers,
- 		VNCAuthorizedUsers:  connRes.vncAuthorizedUsers,
-@@ -271,6 +271,10 @@
- 	generateResources func(*nmdata.PolicyRule, []*nmdata.Peer, int),
- 	state *PeerConnResolveState,
- ) {
-+	// Routed sources are handled separately from peer identities and SSH authorization.
-+	if nmdata.IsRoutedSource(rule.SourceResource) {
-+		return
-+	}
- 	sourcePeers, peerInSources := c.resolveRuleEndpoint(rule.SourceResource, rule.Sources, targetPeerID, sourcePostureChecks)
- 	destinationPeers, peerInDestinations := c.resolveRuleEndpoint(rule.DestinationResource, rule.Destinations, targetPeerID, nil)
- 
-@@ -749,7 +753,7 @@
- 				continue
- 			}
- 			for _, rule := range policy.Rules {
--				if rule == nil {
-+				if rule == nil || nmdata.IsRoutedSource(rule.SourceResource) {
- 					continue
- 				}
- 				if slices.Contains(rule.Destinations, groupID) {
-@@ -770,7 +774,7 @@
- 		}
- 
- 		for _, rule := range policy.Rules {
--			if rule == nil || !rule.Enabled {
-+			if rule == nil || !rule.Enabled || nmdata.IsRoutedSource(rule.SourceResource) {
- 				continue
- 			}
- 
-@@ -880,6 +884,9 @@
- }
- 
- func (c *NetworkMapComponents) getResourcePolicyPeers(policy *nmdata.Policy) []string {
-+	if nmdata.IsRoutedSource(policy.Rules[0].SourceResource) {
-+		return nil
-+	}
- 	if policy.Rules[0].SourceResource.Type == string(ResourceTypePeer) && policy.Rules[0].SourceResource.ID != "" {
- 		return []string{policy.Rules[0].SourceResource.ID}
- 	}
-@@ -982,7 +989,7 @@
- 			continue
- 		}
- 		for _, rule := range policy.Rules {
--			if rule == nil {
-+			if rule == nil || nmdata.IsRoutedSource(rule.SourceResource) {
- 				continue
- 			}
- 			for _, sourceGroup := range rule.Sources {
-diff --git a/shared/management/types/routed_source_firewall.go b/shared/management/types/routed_source_firewall.go
-new file mode 100644
---- /dev/null
-+++ b/shared/management/types/routed_source_firewall.go
-@@ -0,0 +1,109 @@
-+package types
-+
-+import (
-+	"net/netip"
-+	"strconv"
-+
-+	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
-+)
-+
-+// routedSourceFirewallRules adds local-input ACLs only for an explicitly
-+// selected route already available to this peer via the ordinary ACL map.
-+func (c *NetworkMapComponents) routedSourceFirewallRules(routes, resourceRoutes []*nmdata.Route) []*FirewallRule {
-+	target := c.GetPeerInfo(c.PeerID)
-+	if target == nil || !target.SupportsSourcePrefixes() || !target.HasCapability(nmdata.RoutedSourceCapability) || c.Network == nil {
-+		return nil
-+	}
-+	overlay, err := netip.ParsePrefix(c.Network.Net.String())
-+	if err != nil || !overlay.Addr().Is4() {
-+		return nil
-+	}
-+	var rules []*FirewallRule
-+	for _, policy := range c.Policies {
-+		if policy == nil || !policy.Enabled {
-+			continue
-+		}
-+		for _, rule := range policy.Rules {
-+			if rule == nil || !rule.Enabled || !nmdata.ValidRoutedSourceRule(rule, policy.SourcePostureChecks) {
-+				continue
-+			}
-+			_, member := c.resolveRuleEndpoint(rule.DestinationResource, rule.Destinations, c.PeerID, nil)
-+			if !member {
-+				continue
-+			}
-+			id, prefix, _ := nmdata.ParseRoutedSource(rule.SourceResource)
-+			if prefix.Overlaps(overlay) || !c.admittedSourceRoute(id, prefix, routes, resourceRoutes) {
-+				continue
-+			}
-+			rules = append(rules, expandRoutedSourceRule(rule, prefix)...)
-+		}
-+	}
-+	return rules
-+}
-+
-+func (c *NetworkMapComponents) admittedSourceRoute(id string, prefix netip.Prefix, routes, resourceRoutes []*nmdata.Route) bool {
-+	var routerKey string
-+	for _, raw := range c.Routes {
-+		if raw == nil || raw.ID != id || !nmdata.EligibleRoutedSource(raw, prefix) || raw.Peer == c.PeerID {
-+			continue
-+		}
-+		router := c.GetPeerInfo(raw.Peer)
-+		if router == nil || router.Key == "" || c.IsLoginExpired(router) {
-+			return false
-+		}
-+		routerKey = router.Key
-+		break
-+	}
-+	if routerKey == "" {
-+		return false
-+	}
-+	found := false
-+	for _, route := range routes {
-+		if route == nil {
-+			continue
-+		}
-+		if route.ID == id && route.Enabled && !route.Masquerade && route.Network == prefix && route.Peer == routerKey {
-+			found = true
-+			continue
-+		}
-+		// Ambiguous cryptokey routing must never grant access from another peer.
-+		if route.Peer != routerKey && (route.IsDynamic() || !route.Network.IsValid() || route.Network.Overlaps(prefix)) {
-+			return false
-+		}
-+	}
-+	for _, route := range resourceRoutes {
-+		if route != nil && route.Peer != routerKey && (route.IsDynamic() || !route.Network.IsValid() || route.Network.Overlaps(prefix)) {
-+			return false
-+		}
-+	}
-+	return found
-+}
-+
-+func expandRoutedSourceRule(rule *nmdata.PolicyRule, prefix netip.Prefix) []*FirewallRule {
-+	base := FirewallRule{
-+		PolicyID: rule.ID, SourcePrefix: prefix, Direction: FirewallRuleDirectionIN,
-+		Action: rule.Action, Protocol: rule.Protocol,
-+	}
-+	var rules []*FirewallRule
-+	for _, port := range rule.Ports {
-+		value, err := strconv.ParseUint(port, 10, 16)
-+		if err != nil || value == 0 {
-+			return nil
-+		}
-+		copy := base
-+		copy.Port = strconv.FormatUint(value, 10)
-+		rules = append(rules, &copy)
-+	}
-+	for _, ports := range rule.PortRanges {
-+		if ports.Start == 0 || ports.End < ports.Start {
-+			return nil
-+		}
-+		copy := base
-+		copy.PortRange = RulePortRange{Start: ports.Start, End: ports.End}
-+		rules = append(rules, &copy)
-+	}
-+	if len(rule.Ports) == 0 && len(rule.PortRanges) == 0 {
-+		return []*FirewallRule{&base}
-+	}
-+	return rules
-+}
-diff --git a/shared/management/networkmap/encode.go b/shared/management/networkmap/encode.go
---- a/shared/management/networkmap/encode.go
-+++ b/shared/management/networkmap/encode.go
-@@ -73,7 +73,16 @@
- 			Port:      rule.Port,
- 		}
- 
--		if useSourcePrefixes && rule.PeerIP != "" {
-+		if rule.SourcePrefix.IsValid() {
-+			if !useSourcePrefixes || rule.SourcePrefix.Bits() == 0 {
-+				continue
-+			}
-+			encoded, err := netiputil.EncodePrefix(rule.SourcePrefix.Masked())
-+			if err != nil {
-+				continue
-+			}
-+			fwRule.SourcePrefixes = [][]byte{encoded}
-+		} else if useSourcePrefixes && rule.PeerIP != "" {
- 			result = append(result, populateSourcePrefixes(fwRule, rule, includeIPv6)...)
- 		}
- 
-diff --git a/client/internal/acl/manager.go b/client/internal/acl/manager.go
---- a/client/internal/acl/manager.go
-+++ b/client/internal/acl/manager.go
-@@ -575,11 +575,11 @@
- 	if len(r.SourcePrefixes) > 0 {
- 		out := make([]netip.Prefix, 0, len(r.SourcePrefixes))
- 		for _, raw := range r.SourcePrefixes {
--			addr, err := netiputil.DecodeAddr(raw)
-+			prefix, err := netiputil.DecodePrefix(raw)
- 			if err != nil {
- 				return nil, fmt.Errorf("decode source prefix: %w", err)
- 			}
--			out = append(out, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
-+			out = append(out, prefix.Masked())
- 		}
- 		return out, nil
- 	}
-diff --git a/shared/management/client/grpc.go b/shared/management/client/grpc.go
---- a/shared/management/client/grpc.go
-+++ b/shared/management/client/grpc.go
-@@ -27,6 +27,7 @@
- 	"github.com/netbirdio/netbird/encryption"
- 	"github.com/netbirdio/netbird/shared/management/domain"
- 	nbmgmtgrpc "github.com/netbirdio/netbird/shared/management/grpc"
-+	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
- 	"github.com/netbirdio/netbird/shared/management/proto"
- 	"github.com/netbirdio/netbird/util/wsproxy"
- )
-@@ -1103,6 +1104,9 @@
- 		proto.PeerCapability_PeerCapabilitySourcePrefixes,
- 		proto.PeerCapability_PeerCapabilityPQMLKEM,
- 	}
-+	if info.GoOS == "linux" {
-+		caps = append(caps, proto.PeerCapability(nmdata.RoutedSourceCapability))
-+	}
- 	if !info.DisableIPv6 {
- 		caps = append(caps, proto.PeerCapability_PeerCapabilityIPv6Overlay)
- 	}
-diff --git a/shared/management/networkmap/envelope.go b/shared/management/networkmap/envelope.go
---- a/shared/management/networkmap/envelope.go
-+++ b/shared/management/networkmap/envelope.go
-@@ -4,7 +4,9 @@
- 	"context"
- 	"encoding/base64"
- 	"fmt"
-+	"runtime"
- 
-+	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
- 	"github.com/netbirdio/netbird/shared/management/proto"
- 	"github.com/netbirdio/netbird/shared/management/types"
- )
-@@ -56,6 +58,10 @@
- 	localPeer := components.Peers[canonicalKey]
- 	if localPeer == nil {
- 		return nil, fmt.Errorf("receiving peer (wg_key prefix %q) not found among %d decoded peers — components have no PeerID, Calculate would return empty", trimKey(localPeerKey), len(components.Peers))
-+	}
-+	// This binary understands routed sources; older clients are not sent those policies.
-+	if runtime.GOOS == "linux" && !localPeer.HasCapability(nmdata.RoutedSourceCapability) {
-+		localPeer.Meta.Capabilities = append(localPeer.Meta.Capabilities, nmdata.RoutedSourceCapability)
- 	}
- 	components.PeerID = canonicalKey
- 	components.SkipRouteFirewallRules = skipRouteFirewallRules
-diff --git a/management/internals/shared/grpc/components_encoder.go b/management/internals/shared/grpc/components_encoder.go
---- a/management/internals/shared/grpc/components_encoder.go
-+++ b/management/internals/shared/grpc/components_encoder.go
-@@ -247,6 +247,12 @@
- 			if r == nil || !r.Enabled {
- 				continue
- 			}
-+			if nmdata.IsRoutedSource(r.SourceResource) {
-+				target := e.components.Peers[e.components.PeerID]
-+				if target == nil || !target.HasCapability(nmdata.RoutedSourceCapability) || !nmdata.ValidRoutedSourceRule(r, pol.SourcePostureChecks) || e.routeSourceToProto(r.SourceResource) == nil {
-+					continue
-+				}
-+			}
- 			out = append(out, e.encodePolicyRule(pol, r))
- 		}
- 	}
-@@ -378,6 +384,9 @@
- // today (Calculate's resource-typed rule path consults SourceResource only
- // for "peer" — other types fall through to group-based lookup).
- func (e *componentEncoder) resourceToProto(r nmdata.Resource) *proto.ResourceCompact {
-+	if nmdata.IsRoutedSource(r) {
-+		return e.routeSourceToProto(r)
-+	}
- 	if !types.ResourceType(r.Type).Valid() || r.ID == "" {
- 		return nil
- 	}
-@@ -401,6 +410,21 @@
- 	out.Id = publicID
- 
- 	return out
-+}
-+
-+// routeSourceToProto translates the route ID to the same public ID used by RouteRaw.
-+func (e *componentEncoder) routeSourceToProto(resource nmdata.Resource) *proto.ResourceCompact {
-+	id, prefix, ok := nmdata.ParseRoutedSource(resource)
-+	if !ok {
-+		return nil
-+	}
-+	for _, route := range e.components.Routes {
-+		if route != nil && route.ID == id && route.PublicID != "" && nmdata.EligibleRoutedSource(route, prefix) {
-+			ref := nmdata.RoutedSourceResource(route.PublicID, prefix)
-+			return &proto.ResourceCompact{Type: ref.Type, Id: ref.ID}
-+		}
-+	}
-+	return nil
- }
- 
- // postureCheckSeqs translates a slice of posture-check xids to their
-diff --git a/management/server/policy.go b/management/server/policy.go
---- a/management/server/policy.go
-+++ b/management/server/policy.go
-@@ -15,6 +15,7 @@
- 	"github.com/netbirdio/netbird/management/server/activity"
- 	"github.com/netbirdio/netbird/management/server/affectedpeers"
- 	"github.com/netbirdio/netbird/management/server/posture"
-+	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
- 	"github.com/netbirdio/netbird/shared/management/status"
- )
- 
-@@ -170,6 +171,14 @@
- // validatePolicy validates the policy and its rules. For updates it returns
- // the existing policy loaded from the store so callers can avoid a second read.
- func validatePolicy(ctx context.Context, transaction store.Store, accountID string, policy *types.Policy) (*types.Policy, error) {
-+	if policy == nil {
-+		return nil, status.Errorf(status.InvalidArgument, "nil policy")
-+	}
-+	for _, rule := range policy.Rules {
-+		if rule == nil {
-+			return nil, status.Errorf(status.InvalidArgument, "nil policy rule")
-+		}
-+	}
- 	var existingPolicy *types.Policy
- 	if policy.ID != "" {
- 		var err error
-@@ -205,6 +214,21 @@
- 	}
- 
- 	for i, rule := range policy.Rules {
-+		if nmdata.IsRoutedSource(nmdata.Resource{ID: rule.DestinationResource.ID, Type: string(rule.DestinationResource.Type)}) {
-+			return nil, status.Errorf(status.InvalidArgument, "routed subnets are supported only as policy sources")
-+		}
-+		source := nmdata.Resource{ID: rule.SourceResource.ID, Type: string(rule.SourceResource.Type)}
-+		routedSource := nmdata.IsRoutedSource(source)
-+		if routedSource && policy.Enabled && rule.Enabled {
-+			if !rule.ValidRoutedSourceRule(policy.SourcePostureChecks) {
-+				return nil, status.Errorf(status.InvalidArgument, "routed source requires a one-way accept rule to peers, without posture checks or identity-based access")
-+			}
-+			id, prefix, _ := nmdata.ParseRoutedSource(source)
-+			route, err := transaction.GetRouteByID(ctx, store.LockingStrengthNone, accountID, id)
-+			if err != nil || route == nil || !nmdata.EligibleRoutedSource(types.TwinRoute(route), prefix) {
-+				return nil, status.Errorf(status.InvalidArgument, "selected routed source must be an enabled, non-masqueraded IPv4 subnet with one explicit routing peer")
-+			}
-+		}
- 		ruleCopy := rule.Copy()
- 		if ruleCopy.ID == "" {
- 			ruleCopy.ID = policy.ID // TODO: when policy can contain multiple rules, need refactor
-@@ -213,6 +237,9 @@
- 
- 		ruleCopy.Sources = getValidGroupIDs(groups, ruleCopy.Sources)
- 		ruleCopy.Destinations = getValidGroupIDs(groups, ruleCopy.Destinations)
-+		if routedSource && policy.Enabled && rule.Enabled && !ruleCopy.ValidRoutedSourceRule(policy.SourcePostureChecks) {
-+			return nil, status.Errorf(status.InvalidArgument, "routed source requires a valid destination peer or group")
-+		}
- 		policy.Rules[i] = ruleCopy
- 	}
- 
-diff --git a/management/server/types/account_networkmapdata.go b/management/server/types/account_networkmapdata.go
---- a/management/server/types/account_networkmapdata.go
-+++ b/management/server/types/account_networkmapdata.go
-@@ -283,6 +283,12 @@
- 	}
- }
- 
-+// ValidRoutedSourceRule validates the routed-source policy against the
-+// same constraints used by both network map calculators.
-+func (r *PolicyRule) ValidRoutedSourceRule(postureChecks []string) bool {
-+	return nmdata.ValidRoutedSourceRule(twinRule(r), postureChecks)
-+}
-+
- func twinRule(r *PolicyRule) *nmdata.PolicyRule {
- 	if r == nil {
- 		return nil
-diff --git a/management/server/types/account.go b/management/server/types/account.go
---- a/management/server/types/account.go
-+++ b/management/server/types/account.go
-@@ -924,7 +924,7 @@
- 		}
- 
- 		for _, rule := range policy.Rules {
--			if !rule.Enabled || rule.Action != PolicyTrafficActionAccept {
-+			if rule == nil || !rule.Enabled || rule.Action != PolicyTrafficActionAccept || nmdata.IsRoutedSource(twinResource(rule.SourceResource)) {
- 				continue
- 			}
- 
-@@ -977,6 +977,9 @@
- 
- 		for _, policy := range account.Policies {
- 			for _, rule := range policy.Rules {
-+				if rule == nil || nmdata.IsRoutedSource(twinResource(rule.SourceResource)) {
-+					continue
-+				}
- 				exist := slices.ContainsFunc(rule.Destinations, func(groupID string) bool {
- 					return groupID == group.ID
- 				})
-@@ -1049,6 +1052,9 @@
- 				continue
- 			}
- 
-+			if nmdata.IsRoutedSource(twinResource(rule.SourceResource)) {
-+				continue
-+			}
- 			if rule.DestinationResource.ID == resourceId {
- 				resourceAppliedPolicies = append(resourceAppliedPolicies, policy)
- 				break
-diff --git a/shared/management/networkmap/networkmapcompute.go b/shared/management/networkmap/networkmapcompute.go
---- a/shared/management/networkmap/networkmapcompute.go
-+++ b/shared/management/networkmap/networkmapcompute.go
-@@ -399,7 +399,9 @@
- 				}
- 			}
- 
--			authReqs.collectFor(rule, peerSSHEnabled, peerInSources, peerInDestinations)
-+			if !nmdata.IsRoutedSource(rule.SourceResource) {
-+				authReqs.collectFor(rule, peerSSHEnabled, peerInSources, peerInDestinations)
-+			}
- 		}
- 		if policyRelevant {
- 			relevantPolicies = append(relevantPolicies, policy)
 diff --git a/shared/management/networkmap/routed_source_test.go b/shared/management/networkmap/routed_source_test.go
 new file mode 100644
+index 0000000..c660352
 --- /dev/null
 +++ b/shared/management/networkmap/routed_source_test.go
 @@ -0,0 +1,166 @@
@@ -724,98 +1377,201 @@ new file mode 100644
 +		})
 +	}
 +}
-diff --git a/client/internal/acl/grouping_test.go b/client/internal/acl/grouping_test.go
---- a/client/internal/acl/grouping_test.go
-+++ b/client/internal/acl/grouping_test.go
-@@ -316,3 +316,21 @@
- 	acl.ApplyFiltering(netmap2, false)
- 	require.Equal(t, 0, len(acl.peerRulesPairs), "retry should succeed")
- }
+diff --git a/shared/management/types/firewall_rule.go b/shared/management/types/firewall_rule.go
+index 2efedf6..c8f9348 100644
+--- a/shared/management/types/firewall_rule.go
++++ b/shared/management/types/firewall_rule.go
+@@ -3,6 +3,7 @@ package types
+ import (
+ 	"context"
+ 	"fmt"
++	"net/netip"
+ 	"reflect"
+ 	"strconv"
+ 	"strings"
+@@ -26,6 +27,9 @@ type FirewallRule struct {
+ 	// PeerIP of the peer
+ 	PeerIP string
+ 
++	// SourcePrefix is set only for explicit routed-source rules.
++	SourcePrefix netip.Prefix
 +
-+// TestExtractRuleSourcesPreservesSubnet checks that a routed CIDR reaches the
-+// firewall intact, rather than being silently narrowed to the network address.
-+func TestExtractRuleSourcesPreservesSubnet(t *testing.T) {
-+	want := netip.MustParsePrefix("10.231.40.0/22")
-+	raw, err := netiputil.EncodePrefix(want)
-+	require.NoError(t, err)
-+	sources, err := extractRuleSources(&mgmProto.FirewallRule{SourcePrefixes: [][]byte{raw}})
-+	require.NoError(t, err)
-+	require.Equal(t, []netip.Prefix{want}, sources)
-+	require.True(t, sources[0].Contains(netip.MustParseAddr("10.231.41.11")))
-+	require.False(t, sources[0].Contains(netip.MustParseAddr("10.231.44.47")))
-+	_, err = extractRuleSources(&mgmProto.FirewallRule{SourcePrefixes: [][]byte{{10, 231, 40, 0, 33}}})
-+	require.Error(t, err)
-+	sources, err = extractRuleSources(&mgmProto.FirewallRule{PeerIP: "100.64.12.1"})
-+	require.NoError(t, err)
-+	require.Equal(t, []netip.Prefix{netip.MustParsePrefix("100.64.12.1/32")}, sources)
-+}
-diff --git a/management/server/routed_source_policy_test.go b/management/server/routed_source_policy_test.go
+ 	// Direction of the traffic
+ 	Direction int
+ 
+diff --git a/shared/management/types/networkmap_components.go b/shared/management/types/networkmap_components.go
+index 9d3ff17..df2e09e 100644
+--- a/shared/management/types/networkmap_components.go
++++ b/shared/management/types/networkmap_components.go
+@@ -205,7 +205,7 @@ func (c *NetworkMapComponents) Calculate(ctx context.Context) *NetworkMap {
+ 		Routes:              append(filterAndExpandRoutes(networkResourcesRoutes, includeIPv6), routesUpdate...),
+ 		DNSConfig:           dnsUpdate,
+ 		OfflinePeers:        offlinePeers,
+-		FirewallRules:       connRes.firewallRules,
++		FirewallRules:       append(connRes.firewallRules, c.routedSourceFirewallRules(routesUpdate, networkResourcesRoutes)...),
+ 		RoutesFirewallRules: append(networkResourcesFirewallRules, routesFirewallRules...),
+ 		AuthorizedUsers:     connRes.authorizedUsers,
+ 		VNCAuthorizedUsers:  connRes.vncAuthorizedUsers,
+@@ -271,6 +271,10 @@ func (c *NetworkMapComponents) applyPolicyRule(
+ 	generateResources func(*nmdata.PolicyRule, []*nmdata.Peer, int),
+ 	state *PeerConnResolveState,
+ ) {
++	// Routed sources are handled separately from peer identities and SSH authorization.
++	if nmdata.IsRoutedSource(rule.SourceResource) {
++		return
++	}
+ 	sourcePeers, peerInSources := c.resolveRuleEndpoint(rule.SourceResource, rule.Sources, targetPeerID, sourcePostureChecks)
+ 	destinationPeers, peerInDestinations := c.resolveRuleEndpoint(rule.DestinationResource, rule.Destinations, targetPeerID, nil)
+ 
+@@ -749,7 +753,7 @@ func (c *NetworkMapComponents) getAllRoutePoliciesFromGroups(accessControlGroups
+ 				continue
+ 			}
+ 			for _, rule := range policy.Rules {
+-				if rule == nil {
++				if rule == nil || nmdata.IsRoutedSource(rule.SourceResource) {
+ 					continue
+ 				}
+ 				if slices.Contains(rule.Destinations, groupID) {
+@@ -770,7 +774,7 @@ func (c *NetworkMapComponents) getRouteFirewallRules(ctx context.Context, peerID
+ 		}
+ 
+ 		for _, rule := range policy.Rules {
+-			if rule == nil || !rule.Enabled {
++			if rule == nil || !rule.Enabled || nmdata.IsRoutedSource(rule.SourceResource) {
+ 				continue
+ 			}
+ 
+@@ -880,6 +884,9 @@ func (c *NetworkMapComponents) processResourcePolicies(
+ }
+ 
+ func (c *NetworkMapComponents) getResourcePolicyPeers(policy *nmdata.Policy) []string {
++	if nmdata.IsRoutedSource(policy.Rules[0].SourceResource) {
++		return nil
++	}
+ 	if policy.Rules[0].SourceResource.Type == string(ResourceTypePeer) && policy.Rules[0].SourceResource.ID != "" {
+ 		return []string{policy.Rules[0].SourceResource.ID}
+ 	}
+@@ -982,7 +989,7 @@ func (c *NetworkMapComponents) getPoliciesSourcePeers(policies []*nmdata.Policy)
+ 			continue
+ 		}
+ 		for _, rule := range policy.Rules {
+-			if rule == nil {
++			if rule == nil || nmdata.IsRoutedSource(rule.SourceResource) {
+ 				continue
+ 			}
+ 			for _, sourceGroup := range rule.Sources {
+diff --git a/shared/management/types/routed_source_firewall.go b/shared/management/types/routed_source_firewall.go
 new file mode 100644
+index 0000000..261860e
 --- /dev/null
-+++ b/management/server/routed_source_policy_test.go
-@@ -0,0 +1,65 @@
-+package server
++++ b/shared/management/types/routed_source_firewall.go
+@@ -0,0 +1,109 @@
++package types
 +
 +import (
-+	"context"
 +	"net/netip"
-+	"testing"
++	"strconv"
 +
-+	"github.com/netbirdio/netbird/management/server/store"
-+	"github.com/netbirdio/netbird/management/server/types"
-+	"github.com/netbirdio/netbird/route"
-+	"github.com/netbirdio/netbird/shared/management/status"
-+	"github.com/stretchr/testify/require"
-+	"go.uber.org/mock/gomock"
++	"github.com/netbirdio/netbird/shared/management/networkmap/nmdata"
 +)
 +
-+func TestValidateRoutedSourcePolicy(t *testing.T) {
-+	for _, tc := range []struct {
-+		name         string
-+		change       func(*types.Policy, *route.Route)
-+		expectLookup bool
-+		missing      bool
-+		valid        bool
-+	}{
-+		{"valid", func(*types.Policy, *route.Route) {}, true, false, true},
-+		{"disabled can be edited after route removal", func(p *types.Policy, _ *route.Route) { p.Enabled = false }, false, false, true},
-+		{"wrong account or missing route", func(*types.Policy, *route.Route) {}, true, true, false},
-+		{"masquerading", func(_ *types.Policy, r *route.Route) { r.Masquerade = true }, true, false, false},
-+		{"wrong CIDR", func(_ *types.Policy, r *route.Route) { r.Network = netip.MustParsePrefix("10.231.0.0/16") }, true, false, false},
-+		{"two-way", func(p *types.Policy, _ *route.Route) { p.Rules[0].Bidirectional = true }, false, false, false},
-+		{"posture check", func(p *types.Policy, _ *route.Route) { p.SourcePostureChecks = []string{"posture"} }, false, false, false},
-+		{"mixed sources", func(p *types.Policy, _ *route.Route) { p.Rules[0].Sources = []string{"field"} }, false, false, false},
-+		{"malformed source", func(p *types.Policy, _ *route.Route) { p.Rules[0].SourceResource.ID = "route:invalid" }, false, false, false},
-+		{"non-peer destination", func(p *types.Policy, _ *route.Route) {
-+			p.Rules[0].Destinations = nil
-+			p.Rules[0].DestinationResource = types.Resource{ID: "other", Type: types.ResourceTypeSubnet}
-+		}, false, false, false},
-+	} {
-+		t.Run(tc.name, func(t *testing.T) {
-+			p := &types.Policy{Name: "Office to field", Enabled: true, Rules: []*types.PolicyRule{{
-+				Enabled: true, Action: types.PolicyTrafficActionAccept, Protocol: types.PolicyRuleProtocolICMP,
-+				SourceResource: types.Resource{ID: "route:office:10.231.40.0/22", Type: types.ResourceTypeSubnet},
-+				Destinations:   []string{"field"},
-+			}}}
-+			r := &route.Route{ID: "office", Enabled: true, Peer: "gateway", NetworkType: route.IPv4Network, Network: netip.MustParsePrefix("10.231.40.0/22")}
-+			tc.change(p, r)
-+			mockStore := store.NewMockStore(gomock.NewController(t))
-+			mockStore.EXPECT().GetGroupsByIDs(gomock.Any(), store.LockingStrengthNone, "account", gomock.Any()).Return(map[string]*types.Group{"field": {ID: "field"}}, nil)
-+			mockStore.EXPECT().GetPostureChecksByIDs(gomock.Any(), store.LockingStrengthNone, "account", gomock.Any()).Return(nil, nil)
-+			if tc.expectLookup {
-+				call := mockStore.EXPECT().GetRouteByID(gomock.Any(), store.LockingStrengthNone, "account", "office")
-+				if tc.missing {
-+					call.Return(nil, status.NewRouteNotFoundError("office"))
-+				} else {
-+					call.Return(r, nil)
-+				}
-+			}
-+			_, err := validatePolicy(context.Background(), mockStore, "account", p)
-+			if tc.valid {
-+				require.NoError(t, err)
-+			} else {
-+				require.Error(t, err)
-+			}
-+		})
++// routedSourceFirewallRules adds local-input ACLs only for an explicitly
++// selected route already available to this peer via the ordinary ACL map.
++func (c *NetworkMapComponents) routedSourceFirewallRules(routes, resourceRoutes []*nmdata.Route) []*FirewallRule {
++	target := c.GetPeerInfo(c.PeerID)
++	if target == nil || !target.SupportsSourcePrefixes() || !target.HasCapability(nmdata.RoutedSourceCapability) || c.Network == nil {
++		return nil
 +	}
++	overlay, err := netip.ParsePrefix(c.Network.Net.String())
++	if err != nil || !overlay.Addr().Is4() {
++		return nil
++	}
++	var rules []*FirewallRule
++	for _, policy := range c.Policies {
++		if policy == nil || !policy.Enabled {
++			continue
++		}
++		for _, rule := range policy.Rules {
++			if rule == nil || !rule.Enabled || !nmdata.ValidRoutedSourceRule(rule, policy.SourcePostureChecks) {
++				continue
++			}
++			_, member := c.resolveRuleEndpoint(rule.DestinationResource, rule.Destinations, c.PeerID, nil)
++			if !member {
++				continue
++			}
++			id, prefix, _ := nmdata.ParseRoutedSource(rule.SourceResource)
++			if prefix.Overlaps(overlay) || !c.admittedSourceRoute(id, prefix, routes, resourceRoutes) {
++				continue
++			}
++			rules = append(rules, expandRoutedSourceRule(rule, prefix)...)
++		}
++	}
++	return rules
++}
++
++func (c *NetworkMapComponents) admittedSourceRoute(id string, prefix netip.Prefix, routes, resourceRoutes []*nmdata.Route) bool {
++	var routerKey string
++	for _, raw := range c.Routes {
++		if raw == nil || raw.ID != id || !nmdata.EligibleRoutedSource(raw, prefix) || raw.Peer == c.PeerID {
++			continue
++		}
++		router := c.GetPeerInfo(raw.Peer)
++		if router == nil || router.Key == "" || c.IsLoginExpired(router) {
++			return false
++		}
++		routerKey = router.Key
++		break
++	}
++	if routerKey == "" {
++		return false
++	}
++	found := false
++	for _, route := range routes {
++		if route == nil {
++			continue
++		}
++		if route.ID == id && route.Enabled && !route.Masquerade && route.Network == prefix && route.Peer == routerKey {
++			found = true
++			continue
++		}
++		// Ambiguous cryptokey routing must never grant access from another peer.
++		if route.Peer != routerKey && (route.IsDynamic() || !route.Network.IsValid() || route.Network.Overlaps(prefix)) {
++			return false
++		}
++	}
++	for _, route := range resourceRoutes {
++		if route != nil && route.Peer != routerKey && (route.IsDynamic() || !route.Network.IsValid() || route.Network.Overlaps(prefix)) {
++			return false
++		}
++	}
++	return found
++}
++
++func expandRoutedSourceRule(rule *nmdata.PolicyRule, prefix netip.Prefix) []*FirewallRule {
++	base := FirewallRule{
++		PolicyID: rule.ID, SourcePrefix: prefix, Direction: FirewallRuleDirectionIN,
++		Action: rule.Action, Protocol: rule.Protocol,
++	}
++	var rules []*FirewallRule
++	for _, port := range rule.Ports {
++		value, err := strconv.ParseUint(port, 10, 16)
++		if err != nil || value == 0 {
++			return nil
++		}
++		copy := base
++		copy.Port = strconv.FormatUint(value, 10)
++		rules = append(rules, &copy)
++	}
++	for _, ports := range rule.PortRanges {
++		if ports.Start == 0 || ports.End < ports.Start {
++			return nil
++		}
++		copy := base
++		copy.PortRange = RulePortRange{Start: ports.Start, End: ports.End}
++		rules = append(rules, &copy)
++	}
++	if len(rule.Ports) == 0 && len(rule.PortRanges) == 0 {
++		return []*FirewallRule{&base}
++	}
++	return rules
 +}
