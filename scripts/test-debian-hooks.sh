@@ -62,7 +62,7 @@ assert_no_call "deb-systemd-invoke"
 assert_no_call "netbird service"
 reset_log; export NB_TEST_LOAD=loaded
 touch "$NB_TEST_ACTIVE"
-sh "$tmp/prerm" upgrade 0.85.2+routed.source.2-1
+sh "$tmp/prerm" upgrade 0.85.2+routed.source.3-1
 [[ ! -s "$NB_TEST_LOG" && -e "$NB_TEST_ACTIVE" ]]
 reset_log; touch "$NB_TEST_ACTIVE"
 sh "$tmp/prerm" remove

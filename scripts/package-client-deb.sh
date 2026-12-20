@@ -11,8 +11,8 @@ source_dir="$(cd -- "$1" && pwd)"
 binary="$(realpath -- "$2")"
 arch="$3"
 out="$(cd -- "$4" && pwd)"
-deb_version="0.85.2+routed.source.2-1"
-client_version="0.85.2-routed-source.2"
+deb_version="0.85.2+routed.source.3-1"
+client_version="0.85.2-routed-source.3"
 [[ -f "$binary" && -s "$binary" && -f "$source_dir/LICENSE" ]] || usage
 case "$arch" in
     arm64) goarch=arm64; machine=AArch64; bits=ELF64 ;;
