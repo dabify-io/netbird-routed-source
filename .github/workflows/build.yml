@@ -68,9 +68,9 @@ jobs:
       group: netbird-unified-release
       cancel-in-progress: false
     env:
-      RELEASE_TAG: v0.85.2-routed-source.2
-      DEB_VERSION: 0.85.2+routed.source.2-1
-      RELEASE_VERSION: 0.85.2-routed.source.2-1
+      RELEASE_TAG: v0.85.2-routed-source.3
+      DEB_VERSION: 0.85.2+routed.source.3-1
+      RELEASE_VERSION: 0.85.2-routed.source.3-1
     steps:
       - name: Retrieve successful build
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -132,7 +132,7 @@ jobs:
             release-assets/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
-            --title "NetBird Routed Source 0.85.2-routed-source.2" \
-            --notes "Unofficial NetBird routed-source build: ARM64 and ARMv7 Debian packages plus AMD64 MikroTik CHR server, standalone management alternative, and dashboard images. Verify SHA256SUMS before installing. Use the combined server OR standalone management container, not both. Includes the installer, MikroTik guide, license notice and corresponding source. Pilot the Debian install before fleet rollout." \
+            --title "NetBird Routed Source 0.85.2-routed-source.3" \
+            --notes "Adds sequential peer IPv4 allocation by default (change under Settings > Networks; existing IPs are preserved). Unofficial NetBird routed-source build: ARM64 and ARMv7 Debian packages plus AMD64 MikroTik CHR server, standalone management alternative, and dashboard images. Verify SHA256SUMS before installing. Use the combined server OR standalone management container, not both. Includes the installer, MikroTik guide, license notice and corresponding source. Pilot the Debian install before fleet rollout." \
             --prerelease \
             --latest=false
